@@ -24,13 +24,16 @@ internal static class LifetimeAnalyzerTestHelper
     /// Analyzes source code for disposable-lifetime diagnostics.
     /// </summary>
     /// <param name="source">The source code to analyze.</param>
+    /// <param name="additionalReferences">Optional metadata references for cross-assembly tests.</param>
     /// <returns>The analyzer diagnostics.</returns>
-    internal static async Task<ImmutableArray<Diagnostic>> AnalyzeAsync(string source)
+    internal static async Task<ImmutableArray<Diagnostic>> AnalyzeAsync(
+        string source,
+        params MetadataReference[] additionalReferences)
     {
         var compilation = CSharpCompilation.Create(
             assemblyName: "LifetimeTests",
             syntaxTrees: [CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Preview)),],
-            references: GetMetadataReferences(),
+            references: GetMetadataReferences().AddRange(additionalReferences),
             options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
         var compilerDiagnostics = compilation.GetDiagnostics()
@@ -41,6 +44,34 @@ internal static class LifetimeAnalyzerTestHelper
         return await compilation
             .WithAnalyzers([new DisposableLifetimeAnalyzer(),], CreateAnalyzerOptions(enableOwnershipAnalysis: true))
             .GetAnalyzerDiagnosticsAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Compiles source code into an in-memory metadata reference for cross-assembly testing.
+    /// </summary>
+    /// <param name="source">The library source code.</param>
+    /// <param name="assemblyName">The assembly name.</param>
+    /// <returns>A metadata reference to the compiled assembly.</returns>
+    internal static async Task<MetadataReference> CompileToMetadataReferenceAsync(
+        string source,
+        string assemblyName = "ExternalLibrary")
+    {
+        var compilation = CSharpCompilation.Create(
+            assemblyName: assemblyName,
+            syntaxTrees: [CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Preview)),],
+            references: GetMetadataReferences(),
+            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+
+        var stream = new MemoryStream();
+        await using var _ = stream.ConfigureAwait(false);
+        var emitResult = compilation.Emit(stream);
+        var errors = emitResult.Diagnostics
+            .Where(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error)
+            .ToImmutableArray();
+        await Assert.That(errors).IsEmpty();
+        await Assert.That(emitResult.Success).IsTrue();
+
+        return MetadataReference.CreateFromImage(stream.ToArray());
     }
 
     /// <summary>

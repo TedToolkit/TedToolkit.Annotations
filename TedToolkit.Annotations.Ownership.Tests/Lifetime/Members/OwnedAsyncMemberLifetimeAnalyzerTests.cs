@@ -116,7 +116,7 @@ internal sealed class OwnedAsyncMemberLifetimeAnalyzerTests
         var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(CreateSource($$"""
             sealed class Owner : IAsyncDisposable
             {
-                [Ownership(OwnershipKind.TRANSFERRED)]
+                [Ownership(OwnershipKind.TRANSFERRED, OwnershipFlow.INPUT)]
                 private Resource Resource { get; set; } = new Resource();
 
                 {{disposeMember}}

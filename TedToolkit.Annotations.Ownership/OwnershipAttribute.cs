@@ -12,7 +12,7 @@ namespace TedToolkit.Annotations.Ownership;
 /// The <paramref name="kind"/> argument is required; when the attribute is absent, the analyzer applies boundary-specific defaults.
 /// Method returns and <see langword="out"/> parameters transfer ownership by default, while ordinary parameters and property getters are borrowed by default.
 /// Specify <paramref name="flow"/> for <see langword="ref"/> parameters and properties whose input and output ownership differ.
-/// For a property, <see cref="OwnershipFlow.INPUT"/> applies to its setter and <see cref="OwnershipFlow.OUTPUT"/> applies to its getter.
+/// For a property, <see cref="OwnershipFlow.INPUT"/> with <see cref="OwnershipKind.TRANSFERRED"/> indicates that the property takes and stores ownership of assigned resources (requiring the containing type to dispose it), while <see cref="OwnershipFlow.OUTPUT"/> (and <see cref="OwnershipFlow.DEFAULT"/>) describes the getter's output contract (borrowed by default).
 /// </summary>
 /// <param name="kind">Whether ownership changes in the selected flow. This argument is required.</param>
 /// <param name="flow">The value flow; inferred when omitted.</param>

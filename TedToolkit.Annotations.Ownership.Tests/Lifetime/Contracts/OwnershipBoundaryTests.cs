@@ -145,6 +145,229 @@ internal sealed class OwnershipBoundaryTests
         await Assert.That(diagnostics.Select(diagnostic => diagnostic.Id)).IsEquivalentTo(["TAO014",]);
     }
 
+    /// <summary>
+    /// 验证属性 getter 默认借用语义、自有属性 INPUT 语义与工厂属性 OUTPUT 语义互不冲突。
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test operation.</returns>
+    [Test]
+    public async Task Should_enforce_unified_property_ownership_semantics()
+    {
+        var sharedGetter = await LifetimeAnalyzerTestHelper.AnalyzeAsync(CreateSource("""
+            sealed class Holder : IDisposable
+            {
+                [Ownership(OwnershipKind.TRANSFERRED)]
+                private readonly Resource _shared = new Resource();
+
+                public Resource Shared => _shared;
+
+                public void Dispose() => _shared.Dispose();
+            }
+            """)).ConfigureAwait(false);
+        await Assert.That(sharedGetter).IsEmpty();
+
+        var invalidUnannotatedGetter = await LifetimeAnalyzerTestHelper.AnalyzeAsync(CreateSource("""
+            sealed class Factory
+            {
+                public Resource Bad => new Resource();
+            }
+            """)).ConfigureAwait(false);
+        await Assert.That(invalidUnannotatedGetter.Select(diagnostic => diagnostic.Id)).IsEquivalentTo(["TAO014",]);
+
+        var ownedPropertyRequiresDisposable = await LifetimeAnalyzerTestHelper.AnalyzeAsync(CreateSource("""
+            sealed class MissingDispose
+            {
+                [Ownership(OwnershipKind.TRANSFERRED, OwnershipFlow.INPUT)]
+                public Resource? Owned { get; set; }
+            }
+            """)).ConfigureAwait(false);
+        await Assert.That(ownedPropertyRequiresDisposable.Select(diagnostic => diagnostic.Id)).IsEquivalentTo(["TAO008",]);
+
+        var ownedPropertyNotReleased = await LifetimeAnalyzerTestHelper.AnalyzeAsync(CreateSource("""
+            sealed class Unreleased : IDisposable
+            {
+                [Ownership(OwnershipKind.TRANSFERRED, OwnershipFlow.INPUT)]
+                public Resource? Owned { get; set; }
+
+                public void Dispose() { }
+            }
+            """)).ConfigureAwait(false);
+        await Assert.That(ownedPropertyNotReleased.Select(diagnostic => diagnostic.Id)).IsEquivalentTo(["TAO009",]);
+
+        var ownedPropertyValidAndCallerRules = await LifetimeAnalyzerTestHelper.AnalyzeAsync(CreateSource("""
+            sealed class Owner : IDisposable
+            {
+                [Ownership(OwnershipKind.TRANSFERRED, OwnershipFlow.INPUT)]
+                public Resource? Owned { get; set; }
+
+                public void Dispose() => Owned?.Dispose();
+            }
+
+            sealed class Caller
+            {
+                void Execute()
+                {
+                    using var owner = new Owner();
+                    var resource = new Resource();
+                    owner.Owned = resource;
+                    resource.Dispose();
+                }
+
+                void DisposeGetter()
+                {
+                    using var owner = new Owner();
+                    owner.Owned?.Dispose();
+                }
+            }
+            """)).ConfigureAwait(false);
+        await Assert.That(ownedPropertyValidAndCallerRules.Select(diagnostic => diagnostic.Id)).IsEquivalentTo(["TAO003", "TAO006",]);
+
+        var factoryProperty = await LifetimeAnalyzerTestHelper.AnalyzeAsync(CreateSource("""
+            sealed class Factory
+            {
+                [Ownership(OwnershipKind.TRANSFERRED)]
+                public Resource Create => new Resource();
+            }
+
+            sealed class Caller
+            {
+                void Execute()
+                {
+                    var resource = new Factory().Create;
+                }
+            }
+            """)).ConfigureAwait(false);
+        await Assert.That(factoryProperty.Select(diagnostic => diagnostic.Id)).IsEquivalentTo(["TAO004",]);
+    }
+
+    /// <summary>
+    /// 验证读取自有字段不会误报局部泄漏，且不能直接通过默认转移返回契约返回自有字段。
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test operation.</returns>
+    [Test]
+    public async Task Should_allow_reading_owned_field_without_leak_and_require_unchanged_return()
+    {
+        var validDiagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(CreateSource("""
+            sealed class Owner : IDisposable
+            {
+                [Ownership(OwnershipKind.TRANSFERRED)]
+                private readonly Resource _owned = new Resource();
+
+                public void UseLocalAlias()
+                {
+                    var r = _owned;
+                    r.ToString();
+                }
+
+                [return: Ownership(OwnershipKind.UNCHANGED)]
+                public Resource GetBorrowed() => _owned;
+
+                public void Dispose() => _owned.Dispose();
+            }
+            """)).ConfigureAwait(false);
+        await Assert.That(validDiagnostics).IsEmpty();
+
+        var invalidReturn = await LifetimeAnalyzerTestHelper.AnalyzeAsync(CreateSource("""
+            sealed class Owner : IDisposable
+            {
+                [Ownership(OwnershipKind.TRANSFERRED)]
+                private readonly Resource _owned = new Resource();
+
+                public Resource GetInvalid() => _owned;
+
+                public void Dispose() => _owned.Dispose();
+            }
+            """)).ConfigureAwait(false);
+        await Assert.That(invalidReturn.Select(diagnostic => diagnostic.Id)).IsEquivalentTo(["TAO014",]);
+    }
+
+    /// <summary>
+    /// 验证被调方法体内不得释放或默认转移借用参数，且在构造函数中保存借用参数不会误报转移。
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test operation.</returns>
+    [Test]
+    public async Task Should_enforce_borrowed_parameter_contract_inside_callee_body()
+    {
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(CreateSource("""
+            sealed class Sample
+            {
+                [Ownership(OwnershipKind.UNCHANGED)]
+                private readonly Resource _borrowed;
+
+                public Sample(Resource borrowed)
+                {
+                    _borrowed = borrowed;
+                    borrowed.ToString();
+                }
+
+                void DisposeImplicit(Resource resource) => resource.Dispose();
+
+                void DisposeExplicit([Ownership(OwnershipKind.UNCHANGED)] Resource resource) => resource.Dispose();
+
+                Resource ReturnAsOwned(Resource resource) => resource;
+
+                [return: Ownership(OwnershipKind.UNCHANGED)]
+                Resource ReturnAsBorrowed(Resource resource) => resource;
+            }
+            """)).ConfigureAwait(false);
+
+        await Assert.That(diagnostics.Select(diagnostic => diagnostic.Id)).IsEquivalentTo(["TAO006", "TAO006", "TAO014",]);
+    }
+
+    /// <summary>
+    /// 验证在类型内部读取或按借用契约返回自有属性、以及借用参数进入 using/in/转移参数时的边界行为。
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test operation.</returns>
+    [Test]
+    public async Task Should_handle_owned_property_reads_and_borrowed_parameter_edge_cases()
+    {
+        var ownedPropertyReads = await LifetimeAnalyzerTestHelper.AnalyzeAsync(CreateSource("""
+            #nullable enable
+            sealed class Owner : IDisposable
+            {
+                [Ownership(OwnershipKind.TRANSFERRED, OwnershipFlow.INPUT)]
+                public Resource? Owned { get; set; } = new Resource();
+
+                public void UseAlias()
+                {
+                    var r = Owned;
+                    r?.ToString();
+                }
+
+                [return: Ownership(OwnershipKind.UNCHANGED)]
+                public Resource? GetBorrowed() => Owned;
+
+                public Resource? GetInvalid() => Owned;
+
+                public void Dispose() => Owned?.Dispose();
+            }
+            """)).ConfigureAwait(false);
+        await Assert.That(ownedPropertyReads.Select(diagnostic => diagnostic.Id)).IsEquivalentTo(["TAO014",]);
+
+        var borrowedParameterCases = await LifetimeAnalyzerTestHelper.AnalyzeAsync(CreateSource("""
+            sealed class Consumer
+            {
+                public void Take([Ownership(OwnershipKind.TRANSFERRED)] Resource resource) => resource.Dispose();
+            }
+
+            sealed class Sample
+            {
+                void UsingBorrowed(Resource resource)
+                {
+                    using var alias = resource;
+                }
+
+                void DisposeIn(in Resource resource) => resource.Dispose();
+
+                void PassBorrowedToTransferred(Resource resource, Consumer consumer)
+                {
+                    consumer.Take(resource);
+                    resource.ToString();
+                }
+            }
+            """)).ConfigureAwait(false);
+        await Assert.That(borrowedParameterCases.Select(diagnostic => diagnostic.Id)).IsEquivalentTo(["TAO006", "TAO006",]);
+    }
+
     private static string CreateSource(string members)
     {
         return $$"""

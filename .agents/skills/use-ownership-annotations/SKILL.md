@@ -1,9 +1,10 @@
 ---
 name: use-ownership-annotations
 description: >-
-  Specify disposable-resource ownership transfer and callback lifetime with
+  Specify disposable-resource ownership transfer, disposal release hooks, and callback lifetime with
   TedToolkit.Annotations.Ownership. Use when a project that references the package exposes borrowed,
-  transferred, stored, deferred, or subscription-lifetime values across a C# API boundary.
+  transferred, stored, deferred, or subscription-lifetime values across a C# API boundary, or
+  defines virtual/abstract disposal template hooks.
 ---
 
 # Use TedToolkit.Annotations.Ownership
@@ -18,8 +19,8 @@ Keep non-mutation and other operational behavior separate from the ownership con
    the failed package gate.
 2. Trace every in-scope disposable and callback through normal return, exception, cancellation,
    replacement, and disposal paths. Complete when each path names the responsible owner and lifetime.
-3. Draft the smallest matching `Ownership` or `CallbackLifetime` annotation with equivalent XML
-   text. Show it and wait for explicit approval before editing.
+3. Draft the smallest matching `Ownership`, `ReleaseMethod`, or `CallbackLifetime` annotation with
+   equivalent XML text. Show it and wait for explicit approval before editing.
 4. After approval, run the analyzer and affected tests. Complete when every path has exactly one
    disposal responsibility, callback escape is represented, and no leak or double-dispose is hidden.
 
@@ -38,15 +39,37 @@ public void Subscribe([CallbackLifetime(CallbackLifetimeKind.SUBSCRIPTION)] Acti
 ```
 
 For `ref` parameters and properties, specify `OwnershipFlow.INPUT` or `OwnershipFlow.OUTPUT` when
-the two directions differ. Use `IMMEDIATE` for a callback invoked before the method returns,
-`DEFERRED` for later invocation, and `SUBSCRIPTION` for retention until unsubscription or disposal.
+the two directions differ. For settable properties, `OwnershipFlow.INPUT` with `TRANSFERRED` marks
+a property that takes and stores ownership (requiring the containing type to dispose it), while
+`OwnershipFlow.OUTPUT` (and `DEFAULT`) describes the getter (borrowed by default).
+
+Annotate `virtual` or `abstract` disposal template hooks with `[ReleaseMethod]` so overrides in
+derived types satisfy owned-member release analysis across assembly boundaries:
+
+```csharp
+public abstract class GuardBase : IDisposable
+{
+    public void Dispose() => Exit();
+
+    [ReleaseMethod]
+    protected abstract void Exit();
+}
+```
+
+Use `IMMEDIATE` for a callback invoked before the method returns, `DEFERRED` for later invocation,
+and `SUBSCRIPTION` for retention until unsubscription or disposal.
 
 ## Decide the boundary contract
 
 Use `TRANSFERRED` when responsibility to dispose crosses into or out of the API. Use `UNCHANGED` when
-a value remains borrowed despite a boundary default that would imply transfer. Annotate fields when a
-type stores and later disposes a resource. For callbacks, use `IMMEDIATE` only when invocation cannot
-outlive the call; use `DEFERRED` or `SUBSCRIPTION` when the delegate can escape.
+a value remains borrowed despite a boundary default that would imply transfer. Annotate fields (or
+`OwnershipFlow.INPUT` properties) when a type stores and later disposes a resource; reading an owned
+field or property inside the owning type does not transfer ownership to callers, so use
+`[return: Ownership(OwnershipKind.UNCHANGED)]` when returning a borrowed view from a method. Apply
+`[ReleaseMethod]` to `virtual` or `abstract` disposal hooks invoked by `Dispose` or `DisposeAsync`
+(standard `Dispose(bool)`, `DisposeAsyncCore()`, and `SafeHandle.ReleaseHandle()` hooks are
+recognized automatically). For callbacks, use `IMMEDIATE` only when invocation cannot outlive the
+call; use `DEFERRED` or `SUBSCRIPTION` when the delegate can escape.
 
 ## Verify ownership documentation
 

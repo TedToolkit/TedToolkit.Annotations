@@ -29,7 +29,19 @@ public sealed class Cache
 }
 ```
 
-For `ref` parameters and properties, specify the direction with `OwnershipFlow.INPUT` or `OwnershipFlow.OUTPUT` when their input and output contracts differ.
+For `ref` parameters and properties, specify the direction with `OwnershipFlow.INPUT` or `OwnershipFlow.OUTPUT` when their input and output contracts differ. For settable properties, `OwnershipFlow.INPUT` with `OwnershipKind.TRANSFERRED` indicates that the property takes and stores ownership of assigned resources (requiring the containing type to dispose it), while `OwnershipFlow.OUTPUT` (and `OwnershipFlow.DEFAULT`) describes the getter's output contract (borrowed by default).
+
+Annotate `virtual` or `abstract` disposal template hooks with `[ReleaseMethod]` so overrides in derived types satisfy owned-member release analysis across assembly boundaries (standard `Dispose(bool)`, `DisposeAsyncCore()`, and `SafeHandle.ReleaseHandle()` hooks, as well as same-assembly base-class template methods, are recognized automatically):
+
+```csharp
+public abstract class GuardBase : IDisposable
+{
+    public void Dispose() => Exit();
+
+    [ReleaseMethod]
+    protected abstract void Exit();
+}
+```
 
 Annotate callback parameters to show whether they can escape the call:
 
@@ -50,7 +62,8 @@ Use `DEFERRED` for a callback retained for later invocation, and `SUBSCRIPTION` 
 
 | Attribute | Effect | Use it when |
 | --- | --- | --- |
-| `Ownership` | States whether a disposable value is borrowed (`UNCHANGED`) or ownership is transferred (`TRANSFERRED`) across a parameter, return, property, or field boundary. | The analyzer default for the boundary does not describe the API, especially when a callee takes responsibility for a parameter or returns a shared resource. |
+| `Ownership` | States whether a disposable value is borrowed (`UNCHANGED`) or ownership is transferred (`TRANSFERRED`) across a parameter, return, property, or field boundary. | The analyzer default for the boundary does not describe the API, especially when a callee takes responsibility for a parameter, a property stores assigned resources (`OwnershipFlow.INPUT`), or a getter returns a new/shared resource. |
+| `ReleaseMethod` | Marks a `virtual` or `abstract` instance method as a disposal template hook invoked by `Dispose` or `DisposeAsync`. | A base class implements `IDisposable` or `IAsyncDisposable` and delegates cleanup to an overridable hook such as `Exit()` or `ExitAsync()`. |
 | `CallbackLifetime` | States whether a callback is invoked only during the call (`IMMEDIATE`), kept for a later call (`DEFERRED`), or retained as a subscription (`SUBSCRIPTION`). | A callback can outlive the invoking call, or callers need to know it definitely cannot escape. |
 
 `Ownership` is not a disposal operation; it documents who is responsible for disposal after the boundary. Use `OwnershipFlow.INPUT` and `OUTPUT` only for `ref` parameters and properties with distinct incoming and outgoing contracts.
@@ -61,7 +74,7 @@ The analyzer checks both `IDisposable` and `IAsyncDisposable` lifetimes. It repo
 
 ## Compatibility
 
-Targets .NET 6.0 through .NET 10.0, .NET Framework 4.7.2 and 4.8, and .NET Standard 2.0 and 2.1.
+Targets .NET 6.0 through .NET 11.0, .NET Framework 4.7.2 and 4.8, and .NET Standard 2.0 and 2.1.
 
 ## Related documentation
 

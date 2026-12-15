@@ -758,11 +758,13 @@ internal sealed class DisposableLifetimeAnalyzerTests
                 public void Dispose() { }
             }
 
-            sealed class Owner
+            sealed class Owner : IDisposable
             {
                 [Ownership(OwnershipKind.TRANSFERRED, OwnershipFlow.INPUT)]
                 [Ownership(OwnershipKind.UNCHANGED, OwnershipFlow.OUTPUT)]
                 public Resource Resource { get; set; } = new Resource();
+
+                public void Dispose() => Resource.Dispose();
             }
 
             sealed class Sample
@@ -770,7 +772,7 @@ internal sealed class DisposableLifetimeAnalyzerTests
                 void Execute()
                 {
                     var resource = new Resource();
-                    var owner = new Owner();
+                    using var owner = new Owner();
                     owner.Resource = resource;
                     resource.Dispose();
 
@@ -1693,7 +1695,7 @@ internal sealed class DisposableLifetimeAnalyzerTests
 
             sealed class Sample : IDisposable
             {
-                [Ownership(OwnershipKind.TRANSFERRED)]
+                [Ownership(OwnershipKind.TRANSFERRED, OwnershipFlow.INPUT)]
                 private Resource Resource { get; set; } = new Resource();
 
                 public void Dispose() => Resource.Dispose();

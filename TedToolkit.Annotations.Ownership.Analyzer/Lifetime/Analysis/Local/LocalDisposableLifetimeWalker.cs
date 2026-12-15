@@ -80,7 +80,7 @@ internal sealed class LocalDisposableLifetimeWalker(
         var aliasesOwnedContainer = IsOwnedContainerSource(operation.Collection);
         if (aliasesOwnedContainer)
         {
-            foreach (var local in GetIterationLocals(operation))
+            foreach (var local in LifetimeOwnershipSemantics.GetIterationLocals(operation))
             {
                 _ownedContainerAliases.Add(local);
             }
@@ -88,12 +88,14 @@ internal sealed class LocalDisposableLifetimeWalker(
 
         base.VisitForEachLoop(operation);
 
-        if (aliasesOwnedContainer)
+        if (!aliasesOwnedContainer)
         {
-            foreach (var local in GetIterationLocals(operation))
-            {
-                _ownedContainerAliases.Remove(local);
-            }
+            return;
+        }
+
+        foreach (var local in LifetimeOwnershipSemantics.GetIterationLocals(operation))
+        {
+            _ownedContainerAliases.Remove(local);
         }
     }
 
@@ -181,7 +183,7 @@ internal sealed class LocalDisposableLifetimeWalker(
         }
 
         var symbol = GetReferencedSymbol(operation.Value);
-        if (symbol is null || !_resources.TryGet(symbol, out var resource))
+        if (symbol is null || !_resources.TryGet(symbol, out var resource) || resource.IsBorrowed)
         {
             return;
         }
@@ -252,39 +254,7 @@ internal sealed class LocalDisposableLifetimeWalker(
         base.VisitReturn(operation);
 
         _resources.ObserveAsyncDisposeResult(operation.ReturnedValue);
-
-        if (!_resources.TryResolveLifetimeObject(operation.ReturnedValue, out var resource))
-        {
-            ValidateUntrackedReturnOwnership(operation.ReturnedValue, operation.Syntax.GetLocation());
-            return;
-        }
-
-        if (!ValidateReturnOwnership(resource, operation.Syntax.GetLocation()))
-        {
-            return;
-        }
-
-        var resourceName = resource.Symbol.Name;
-
-        if (resource.IsUsing)
-        {
-            _diagnostics.ReportDisposedReturn(operation.Syntax.GetLocation(), resourceName);
-            return;
-        }
-
-        switch (resource.TransferOwnership())
-        {
-            case LifetimeTransitionResultType.DISPOSED:
-                _diagnostics.ReportDisposedReturn(operation.Syntax.GetLocation(), resourceName);
-                return;
-
-            case LifetimeTransitionResultType.TRANSFERRED:
-                _diagnostics.ReportTransfer(
-                    LifetimeTransitionResultType.TRANSFERRED,
-                    operation.Syntax.GetLocation(),
-                    resourceName);
-                return;
-        }
+        TransferReturnedValue(operation.ReturnedValue, operation.Syntax.GetLocation());
     }
 
     /// <summary>
@@ -380,8 +350,11 @@ internal sealed class LocalDisposableLifetimeWalker(
             return;
         }
 
-        var ownership = LifetimeOwnershipSemantics.GetResourceOwnership(_resources.Resolve(operation.Instance), contract);
-        if (IsReleaseInvocation(operation) && ownership == LifetimeResourceOwnershipType.BORROWED)
+        var resolvedInstance = _resources.Resolve(operation.Instance);
+        var ownership = LifetimeOwnershipSemantics.GetResourceOwnership(resolvedInstance, contract);
+        if (IsReleaseInvocation(operation)
+            && ownership == LifetimeResourceOwnershipType.BORROWED
+            && !IsCurrentInstanceOwnedProperty(resolvedInstance))
         {
             _diagnostics.ReportBorrowedDisposal(operation.Syntax.GetLocation(), GetResourceName(operation.Instance));
             return;
@@ -444,21 +417,10 @@ internal sealed class LocalDisposableLifetimeWalker(
     {
         foreach (var argument in operation.Arguments)
         {
-            if (argument.Parameter is null || !LifetimeOwnershipSemantics.IsTransferredInput(argument.Parameter))
+            if (argument.Parameter is not null && LifetimeOwnershipSemantics.IsTransferredInput(argument.Parameter))
             {
-                continue;
+                TransferArgumentValue(argument.Value, argument.Syntax.GetLocation());
             }
-
-            var symbol = GetReferencedSymbol(argument.Value);
-            if (symbol is null || !_resources.TryGet(symbol, out var resource))
-            {
-                continue;
-            }
-
-            _diagnostics.ReportTransfer(
-                resource.TransferOwnership(),
-                argument.Syntax.GetLocation(),
-                symbol.Name);
         }
     }
 
@@ -472,22 +434,22 @@ internal sealed class LocalDisposableLifetimeWalker(
 
         foreach (var argument in operation.Arguments)
         {
-            if (argument.Value.Type is not { } argumentType || !contract.IsDisposable(argumentType))
+            if (argument.Value.Type is { } argumentType && contract.IsDisposable(argumentType))
             {
-                continue;
+                TransferArgumentValue(argument.Value, argument.Syntax.GetLocation());
             }
-
-            var symbol = GetReferencedSymbol(argument.Value);
-            if (symbol is null || !_resources.TryGet(symbol, out var resource))
-            {
-                continue;
-            }
-
-            _diagnostics.ReportTransfer(
-                resource.TransferOwnership(),
-                argument.Syntax.GetLocation(),
-                symbol.Name);
         }
+    }
+
+    private void TransferArgumentValue(IOperation value, Location location)
+    {
+        var symbol = GetReferencedSymbol(value);
+        if (symbol is null || !_resources.TryGet(symbol, out var resource) || resource.IsBorrowed)
+        {
+            return;
+        }
+
+        _diagnostics.ReportTransfer(resource.TransferOwnership(), location, symbol.Name);
     }
 
     private static bool TryGetOwnedContainerField(IOperation? operation, out IFieldSymbol field)
@@ -543,30 +505,6 @@ internal sealed class LocalDisposableLifetimeWalker(
         }
 
         return false;
-    }
-
-    private static IEnumerable<ILocalSymbol> GetIterationLocals(IForEachLoopOperation operation)
-    {
-        foreach (var iterationLocal in operation.Locals)
-        {
-            yield return iterationLocal;
-        }
-
-        var loopControlLocal = GetIterationLocal(operation.LoopControlVariable);
-        if (loopControlLocal is null
-            || operation.Locals.Contains(loopControlLocal, SymbolEqualityComparer.Default))
-        {
-            yield break;
-        }
-
-        yield return loopControlLocal;
-    }
-
-    private static ILocalSymbol? GetIterationLocal(IOperation operation)
-    {
-        return operation is IVariableDeclaratorOperation { Symbol: ILocalSymbol local, }
-            ? local
-            : LifetimeOwnershipSemantics.GetReferencedLocal(operation);
     }
 
     private void CheckOwnershipOutput(IInvocationOperation operation)
@@ -691,9 +629,16 @@ internal sealed class LocalDisposableLifetimeWalker(
 
     private void ValidateUntrackedReturnOwnership(IOperation? value, Location location)
     {
-        if (owningMethod is null
-            || LifetimeOwnershipSemantics.GetResourceOwnership(_resources.Resolve(value), contract) is not { } actualOwnership
-            || actualOwnership == LifetimeOwnershipSemantics.GetReturnOwnership(owningMethod))
+        if (owningMethod is null)
+        {
+            return;
+        }
+
+        var resolvedValue = _resources.Resolve(value);
+        var actualOwnership = IsOwnedMemberReference(resolvedValue)
+            ? LifetimeResourceOwnershipType.BORROWED
+            : LifetimeOwnershipSemantics.GetResourceOwnership(resolvedValue, contract);
+        if (actualOwnership is null || actualOwnership == LifetimeOwnershipSemantics.GetReturnOwnership(owningMethod))
         {
             return;
         }
@@ -702,6 +647,19 @@ internal sealed class LocalDisposableLifetimeWalker(
             DisposableLifetimeDiagnostics.InvalidOwnershipContract,
             location,
             owningMethod.AssociatedSymbol?.Name ?? owningMethod.Name));
+    }
+
+    private bool IsOwnedMemberReference(IOperation? operation)
+    {
+        return (operation is IFieldReferenceOperation field && LifetimeOwnershipSemantics.IsExplicitlyOwned(field.Field))
+            || IsCurrentInstanceOwnedProperty(operation);
+    }
+
+    private bool IsCurrentInstanceOwnedProperty(IOperation? operation)
+    {
+        return operation is IPropertyReferenceOperation property
+            && LifetimeOwnershipSemantics.IsCurrentInstanceReference(property.Instance, owningMethod?.ContainingType)
+            && LifetimeOwnershipSemantics.IsOwnedProperty(property.Property);
     }
 
     private void ReportReferencedLocalUse(IOperation? operation, Location location)
@@ -783,9 +741,11 @@ internal sealed class LocalDisposableLifetimeWalker(
             IParameterSymbol parameter => parameter.Type,
             _ => null,
         };
+        var resolvedValue = _resources.Resolve(value);
         if (type is null
             || !contract.IsDisposable(type)
-            || LifetimeOwnershipSemantics.GetResourceOwnership(_resources.Resolve(value), contract) is not { } ownership)
+            || IsCurrentInstanceOwnedProperty(resolvedValue)
+            || LifetimeOwnershipSemantics.GetResourceOwnership(resolvedValue, contract) is not { } ownership)
         {
             lifetimeObject = null;
             return false;
@@ -994,28 +954,17 @@ internal sealed class LocalDisposableLifetimeWalker(
             ?? "resource";
     }
 
-    private static IAnonymousFunctionOperation? GetAnonymousFunction(IOperation operation)
-    {
-        return operation switch
-        {
-            IAnonymousFunctionOperation callback => callback,
-            IDelegateCreationOperation delegateCreation => GetAnonymousFunction(delegateCreation.Target),
-            IConversionOperation conversion => GetAnonymousFunction(conversion.Operand),
-            _ => null,
-        };
-    }
-
     private CallbackCapture? GetCallbackLocals(IOperation operation)
     {
-        operation = _resources.Resolve(operation) ?? operation;
-        if (GetAnonymousFunction(operation) is { } callback)
+        var unwrapped = UnwrapDelegateTarget(_resources.Resolve(operation) ?? operation);
+        if (unwrapped is IAnonymousFunctionOperation callback)
         {
             var locals = new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default);
             new LocalReferenceCollector(locals).Visit(callback.Body);
             return new(locals, callback.Syntax.GetLocation());
         }
 
-        if (controlFlowGraph is null || GetFlowAnonymousFunction(operation) is not { } flowCallback)
+        if (controlFlowGraph is null || unwrapped is not IFlowAnonymousFunctionOperation flowCallback)
         {
             return null;
         }
@@ -1036,14 +985,13 @@ internal sealed class LocalDisposableLifetimeWalker(
         return new(capturedLocals, flowCallback.Syntax.GetLocation());
     }
 
-    private static IFlowAnonymousFunctionOperation? GetFlowAnonymousFunction(IOperation operation)
+    private static IOperation UnwrapDelegateTarget(IOperation operation)
     {
         return operation switch
         {
-            IFlowAnonymousFunctionOperation callback => callback,
-            IDelegateCreationOperation delegateCreation => GetFlowAnonymousFunction(delegateCreation.Target),
-            IConversionOperation conversion => GetFlowAnonymousFunction(conversion.Operand),
-            _ => null,
+            IDelegateCreationOperation delegateCreation => UnwrapDelegateTarget(delegateCreation.Target),
+            IConversionOperation conversion => UnwrapDelegateTarget(conversion.Operand),
+            _ => operation,
         };
     }
 
@@ -1059,22 +1007,22 @@ internal sealed class LocalDisposableLifetimeWalker(
 
     private static IPropertyReferenceOperation? GetPropertyReference(IOperation? operation)
     {
-        return operation switch
-        {
-            IPropertyReferenceOperation propertyReference => propertyReference,
-            IConversionOperation conversion => GetPropertyReference(conversion.Operand),
-            _ => null,
-        };
+        return UnwrapConversion(operation) as IPropertyReferenceOperation;
     }
 
     private static IFieldReferenceOperation? GetFieldReference(IOperation? operation)
     {
-        return operation switch
+        return UnwrapConversion(operation) as IFieldReferenceOperation;
+    }
+
+    private static IOperation? UnwrapConversion(IOperation? operation)
+    {
+        while (operation is IConversionOperation conversion)
         {
-            IFieldReferenceOperation fieldReference => fieldReference,
-            IConversionOperation conversion => GetFieldReference(conversion.Operand),
-            _ => null,
-        };
+            operation = conversion.Operand;
+        }
+
+        return operation;
     }
 
     private static LocalizableResourceString GetCallbackLifetimeName(int callbackLifetime)

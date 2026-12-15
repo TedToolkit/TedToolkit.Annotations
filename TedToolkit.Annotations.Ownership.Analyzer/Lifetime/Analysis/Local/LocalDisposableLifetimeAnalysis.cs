@@ -35,12 +35,20 @@ internal static class LocalDisposableLifetimeAnalysis
         Action<Diagnostic> reportDiagnostic,
         CancellationToken cancellationToken)
     {
-        var root = GetRoot(operationBlock);
-        var graph = CreateGraph(root, cancellationToken);
+        var root = LifetimeControlFlow.GetRoot(operationBlock);
+        if (root is IAttributeOperation)
+        {
+            return;
+        }
+
+        var graph = LifetimeControlFlow.TryCreateGraph(root, cancellationToken);
         if (graph is null)
         {
             // Roslyn cannot create CFGs for every operation-root kind. A linear walk still catches local violations.
-            var fallback = new LocalDisposableLifetimeWalker(contract, reportDiagnostic, owningMethod: owningMethod);
+            var fallback = new LocalDisposableLifetimeWalker(
+                contract,
+                reportDiagnostic,
+                owningMethod: owningMethod);
             fallback.Visit(operationBlock);
             fallback.ReportUndisposedResources();
             return;
@@ -108,12 +116,7 @@ internal static class LocalDisposableLifetimeAnalysis
     /// <returns>The topmost operation in the parent chain.</returns>
     internal static IOperation GetRoot(IOperation operation)
     {
-        while (operation.Parent is { } parent)
-        {
-            operation = parent;
-        }
-
-        return operation;
+        return LifetimeControlFlow.GetRoot(operation);
     }
 
     /// <summary>
@@ -128,20 +131,6 @@ internal static class LocalDisposableLifetimeAnalysis
             !IsSupersededByDefiniteDoubleDispose(diagnostic, diagnosticList));
     }
 
-    private static ControlFlowGraph? CreateGraph(IOperation operationBlock, CancellationToken cancellationToken)
-    {
-        return operationBlock switch
-        {
-            IBlockOperation block => ControlFlowGraph.Create(block, cancellationToken),
-            IMethodBodyOperation methodBody => ControlFlowGraph.Create(methodBody, cancellationToken),
-            IConstructorBodyOperation constructorBody => ControlFlowGraph.Create(constructorBody, cancellationToken),
-            IFieldInitializerOperation fieldInitializer => ControlFlowGraph.Create(fieldInitializer, cancellationToken),
-            IPropertyInitializerOperation propertyInitializer => ControlFlowGraph.Create(propertyInitializer, cancellationToken),
-            IParameterInitializerOperation parameterInitializer => ControlFlowGraph.Create(parameterInitializer, cancellationToken),
-            _ => null,
-        };
-    }
-
     private static LifetimeObjectStore?[] ComputeInputStates(
         ControlFlowGraph graph,
         DisposableContract contract,
@@ -152,23 +141,15 @@ internal static class LocalDisposableLifetimeAnalysis
         CancellationToken cancellationToken)
     {
         // Iterate to a fixed point because back edges can change the abstract state at an earlier block.
-        var inputs = new LifetimeObjectStore?[graph.Blocks.Length];
-        var successors = BuildSuccessors(graph);
-        inputs[0] = CreateInitialState(usingLocals, owningMethod, guaranteedReleaseSymbols);
-        var pending = new Queue<BasicBlock>();
-        pending.Enqueue(graph.Blocks[0]);
-
-        while (pending.Count > 0)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var block = pending.Dequeue();
-            var input = inputs[block.Ordinal];
-            if (input is null)
-            {
-                continue;
-            }
-
-            var output = ProcessBlock(
+        var successors = LifetimeControlFlow.BuildSuccessors(graph);
+        return LifetimeControlFlow.RunWorklist(
+            graph,
+            successors,
+            CreateInitialState(usingLocals, owningMethod, guaranteedReleaseSymbols, contract),
+            state => state.Clone(),
+            LifetimeObjectStore.Merge,
+            (first, second) => first.HasSameState(second),
+            (block, input) => ProcessBlock(
                 block,
                 input,
                 contract,
@@ -176,14 +157,8 @@ internal static class LocalDisposableLifetimeAnalysis
                 graph,
                 localFunctionReleases,
                 owningMethod,
-                cancellationToken);
-            foreach (var successor in successors[block.Ordinal])
-            {
-                Propagate(graph.Blocks[successor], output, inputs, pending);
-            }
-        }
-
-        return inputs;
+                cancellationToken),
+            cancellationToken);
     }
 
     private static void ReportDiagnostics(
@@ -269,7 +244,8 @@ internal static class LocalDisposableLifetimeAnalysis
     private static LifetimeObjectStore CreateInitialState(
         HashSet<ILocalSymbol> usingLocals,
         IMethodSymbol? owningMethod,
-        HashSet<ISymbol> guaranteedReleaseSymbols)
+        HashSet<ISymbol> guaranteedReleaseSymbols,
+        DisposableContract contract)
     {
         var state = new LifetimeObjectStore(usingLocals, guaranteedReleaseSymbols);
         if (owningMethod is null)
@@ -279,7 +255,8 @@ internal static class LocalDisposableLifetimeAnalysis
 
         foreach (var parameter in owningMethod.Parameters)
         {
-            if (!LifetimeOwnershipSemantics.IsTransferredInput(parameter))
+            var isTransferred = LifetimeOwnershipSemantics.IsTransferredInput(parameter);
+            if (!isTransferred && (parameter.RefKind == RefKind.Out || !contract.IsDisposable(parameter.Type)))
             {
                 continue;
             }
@@ -288,7 +265,7 @@ internal static class LocalDisposableLifetimeAnalysis
                 parameter,
                 parameter.Locations.FirstOrDefault() ?? Location.None,
                 isUsing: false,
-                isBorrowed: false));
+                isBorrowed: !isTransferred));
         }
 
         return state;
@@ -376,52 +353,6 @@ internal static class LocalDisposableLifetimeAnalysis
         var collector = new UsingLocalCollector();
         collector.Visit(root);
         return collector.Locals;
-    }
-
-    private static void Propagate(
-        BasicBlock destination,
-        LifetimeObjectStore output,
-        LifetimeObjectStore?[] inputs,
-        Queue<BasicBlock> pending)
-    {
-        var existing = inputs[destination.Ordinal];
-        var merged = existing is null ? output.Clone() : LifetimeObjectStore.Merge(existing, output);
-        if (existing?.HasSameState(merged) == true)
-        {
-            return;
-        }
-
-        inputs[destination.Ordinal] = merged;
-        pending.Enqueue(destination);
-    }
-
-    private static HashSet<int>[] BuildSuccessors(ControlFlowGraph graph)
-    {
-        var successors = Enumerable.Range(0, graph.Blocks.Length).Select(_ => new HashSet<int>()).ToArray();
-        foreach (var block in graph.Blocks)
-        {
-            AddBranch(block.FallThroughSuccessor, successors);
-            AddBranch(block.ConditionalSuccessor, successors);
-        }
-
-        return successors;
-    }
-
-    private static void AddBranch(ControlFlowBranch? branch, HashSet<int>[] successors)
-    {
-        if (branch?.Destination is not { } destination)
-        {
-            return;
-        }
-
-        var sourceOrdinal = branch.Source.Ordinal;
-        foreach (var region in branch.FinallyRegions)
-        {
-            successors[sourceOrdinal].Add(region.FirstBlockOrdinal);
-            sourceOrdinal = region.LastBlockOrdinal;
-        }
-
-        successors[sourceOrdinal].Add(destination.Ordinal);
     }
 
     /// <summary>
@@ -550,48 +481,32 @@ internal static class LocalDisposableLifetimeAnalysis
             CancellationToken cancellationToken)
         {
             // Intersection is intentional: a caller may rely only on releases performed along every path.
-            var inputs = new HashSet<ILocalSymbol>?[graph.Blocks.Length];
-            inputs[0] = new(SymbolEqualityComparer.Default);
-            var successors = BuildSuccessors(graph);
-            var pending = new Queue<BasicBlock>();
-            pending.Enqueue(graph.Blocks[0]);
-            while (pending.Count > 0)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var block = pending.Dequeue();
-                if (inputs[block.Ordinal] is not { } input)
+            var successors = LifetimeControlFlow.BuildSuccessors(graph);
+            var inputs = LifetimeControlFlow.RunWorklist(
+                graph,
+                successors,
+                new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default),
+                state => new HashSet<ILocalSymbol>(state, SymbolEqualityComparer.Default),
+                (first, second) =>
                 {
-                    continue;
-                }
-
-                var output = new HashSet<ILocalSymbol>(input, SymbolEqualityComparer.Default);
-                var collector = new ReleasedLocalCollector(output, contract);
-                foreach (var operation in block.Operations)
+                    var merged = new HashSet<ILocalSymbol>(first, SymbolEqualityComparer.Default);
+                    merged.IntersectWith(second);
+                    return merged;
+                },
+                (first, second) => first.SetEquals(second),
+                (block, input) =>
                 {
-                    collector.Visit(operation);
-                }
-
-                collector.Visit(block.BranchValue);
-                foreach (var successor in successors[block.Ordinal])
-                {
-                    var current = inputs[successor];
-                    var merged = current is null
-                        ? new HashSet<ILocalSymbol>(output, SymbolEqualityComparer.Default)
-                        : new HashSet<ILocalSymbol>(current, SymbolEqualityComparer.Default);
-                    if (current is not null)
+                    var output = new HashSet<ILocalSymbol>(input, SymbolEqualityComparer.Default);
+                    var collector = new ReleasedLocalCollector(output, contract);
+                    foreach (var operation in block.Operations)
                     {
-                        merged.IntersectWith(output);
+                        collector.Visit(operation);
                     }
 
-                    if (current?.SetEquals(merged) == true)
-                    {
-                        continue;
-                    }
-
-                    inputs[successor] = merged;
-                    pending.Enqueue(graph.Blocks[successor]);
-                }
-            }
+                    collector.Visit(block.BranchValue);
+                    return output;
+                },
+                cancellationToken);
 
             return inputs[graph.Blocks.Length - 1] ?? new(SymbolEqualityComparer.Default);
         }

@@ -8,8 +8,6 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Operations;
 
-using TedToolkit.Annotations.Analyzer.Lifetime.Contracts;
-
 namespace TedToolkit.Annotations.Analyzer.Lifetime.Contracts;
 
 /// <summary>
@@ -23,51 +21,8 @@ internal static class LifetimeOwnershipSemantics
     private const string CALLBACK_LIFETIME_ATTRIBUTE_NAME =
         "TedToolkit.Annotations.Ownership.CallbackLifetimeAttribute";
 
-    /// <summary>
-    /// Determines whether a type implements IDisposable.
-    /// </summary>
-    /// <param name="type">The type to inspect.</param>
-    /// <param name="disposableType">The disposal interface resolved from the compilation.</param>
-    /// <returns><see langword="true"/> when <paramref name="type"/> is or implements the interface.</returns>
-    internal static bool IsDisposable(ITypeSymbol type, INamedTypeSymbol disposableType)
-    {
-        return SymbolEqualityComparer.Default.Equals(type, disposableType)
-            || type.AllInterfaces.Any(@interface => SymbolEqualityComparer.Default.Equals(@interface, disposableType));
-    }
-
-    /// <summary>
-    /// Determines whether a type implements a supported disposal contract.
-    /// </summary>
-    /// <param name="type">The type to inspect.</param>
-    /// <param name="contract">The synchronous and asynchronous disposal interfaces.</param>
-    /// <returns><see langword="true"/> when the type supports either disposal contract.</returns>
-    internal static bool IsDisposable(ITypeSymbol type, DisposableContract contract)
-    {
-        return contract.IsDisposable(type);
-    }
-
-    /// <summary>
-    /// Gets resource ownership supplied by an operation.
-    /// </summary>
-    /// <param name="operation">The expression that supplies a resource.</param>
-    /// <param name="disposableType">The disposal interface used to recognize resource types.</param>
-    /// <returns>The supplied ownership, or <see langword="null"/> when the expression is not a recognized resource source.</returns>
-    internal static LifetimeResourceOwnershipType? GetResourceOwnership(IOperation? operation, INamedTypeSymbol disposableType)
-    {
-        return operation switch
-        {
-            IObjectCreationOperation => LifetimeResourceOwnershipType.OWNED,
-            IInvocationOperation invocation when invocation.Type is not null && IsDisposable(invocation.Type, disposableType) =>
-                GetReturnOwnership(invocation.TargetMethod),
-            IPropertyReferenceOperation property when IsDisposable(property.Property.Type, disposableType) =>
-                GetOwnership(property.Property, LifetimeOwnershipFlowType.OUTPUT, LifetimeOwnershipTransferType.UNCHANGED),
-            IFieldReferenceOperation field when IsDisposable(field.Field.Type, disposableType) => GetFieldOwnership(field.Field),
-            IConditionalAccessInstanceOperation conditionalAccess =>
-                GetResourceOwnership(GetConditionalAccessReceiver(conditionalAccess), disposableType),
-            IConversionOperation conversion => GetResourceOwnership(conversion.Operand, disposableType),
-            _ => null,
-        };
-    }
+    private const string RELEASE_METHOD_ATTRIBUTE_NAME =
+        "TedToolkit.Annotations.Ownership.ReleaseMethodAttribute";
 
     /// <summary>
     /// Gets resource ownership supplied by an operation.
@@ -127,7 +82,7 @@ internal static class LifetimeOwnershipSemantics
     }
 
     /// <summary>
-    /// Determines whether a property setter receives transferred ownership.
+    /// Determines whether a property setter receives transferred ownership (making it an owned property).
     /// </summary>
     /// <param name="property">The property whose setter receives the value.</param>
     /// <returns><see langword="true"/> when the setter takes ownership.</returns>
@@ -135,6 +90,45 @@ internal static class LifetimeOwnershipSemantics
     {
         return TryGetOwnershipTransfer(property, LifetimeOwnershipFlowType.INPUT, allowDefaultFlow: false, out var transfer)
             && transfer == LifetimeOwnershipTransferType.TRANSFERRED;
+    }
+
+    /// <summary>
+    /// Determines whether a property is owned by its containing type.
+    /// </summary>
+    /// <param name="property">The property to inspect.</param>
+    /// <returns><see langword="true"/> when the property takes ownership via <c>OwnershipFlow.INPUT</c>.</returns>
+    internal static bool IsOwnedProperty(IPropertySymbol property)
+    {
+        return IsTransferredInput(property);
+    }
+
+    /// <summary>
+    /// Determines whether a method or any method it overrides or implements is marked with <c>[ReleaseMethod]</c>.
+    /// </summary>
+    /// <param name="method">The method to inspect.</param>
+    /// <returns><see langword="true"/> when the method is an annotated release method.</returns>
+    internal static bool IsAnnotatedReleaseMethod(IMethodSymbol method)
+    {
+        if (method.IsStatic || method.MethodKind != MethodKind.Ordinary)
+        {
+            return false;
+        }
+
+        foreach (var related in GetRelatedMethods(method))
+        {
+            if (HasReleaseMethodAttribute(related) || HasReleaseMethodAttribute(related.OriginalDefinition))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasReleaseMethodAttribute(IMethodSymbol method)
+    {
+        return method.GetAttributes().Any(attribute =>
+            attribute.AttributeClass?.ToDisplayString() == RELEASE_METHOD_ATTRIBUTE_NAME);
     }
 
     /// <summary>
@@ -190,7 +184,7 @@ internal static class LifetimeOwnershipSemantics
     internal static LifetimeResourceOwnershipType GetReturnOwnership(IMethodSymbol method)
     {
         return method.AssociatedSymbol is IPropertySymbol property
-            ? GetOwnership(property, LifetimeOwnershipFlowType.OUTPUT, LifetimeOwnershipTransferType.TRANSFERRED)
+            ? GetOwnership(property, LifetimeOwnershipFlowType.OUTPUT, LifetimeOwnershipTransferType.UNCHANGED)
             : GetOwnership(
                 GetReturnAttributes(method),
                 LifetimeOwnershipFlowType.OUTPUT,
@@ -321,10 +315,62 @@ internal static class LifetimeOwnershipSemantics
         return null;
     }
 
+    /// <summary>
+    /// Determines whether an instance operation refers to <see langword="this"/> of <paramref name="ownerType"/> (or an implicit receiver).
+    /// </summary>
+    /// <param name="operation">The instance operation to inspect.</param>
+    /// <param name="ownerType">The expected containing type.</param>
+    /// <returns><see langword="true"/> when the operation targets the current instance.</returns>
+    internal static bool IsCurrentInstanceReference(IOperation? operation, INamedTypeSymbol? ownerType)
+    {
+        if (ownerType is null)
+        {
+            return false;
+        }
+
+        return operation switch
+        {
+            null => true,
+            IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance, Type: { } type, } =>
+                SymbolEqualityComparer.Default.Equals(type.OriginalDefinition, ownerType.OriginalDefinition),
+            IConversionOperation conversion => IsCurrentInstanceReference(conversion.Operand, ownerType),
+            _ => false,
+        };
+    }
+
+    /// <summary>
+    /// Gets all iteration locals declared or referenced by a <see langword="foreach"/> loop.
+    /// </summary>
+    /// <param name="operation">The <see langword="foreach"/> operation.</param>
+    /// <returns>The loop iteration locals.</returns>
+    internal static IEnumerable<ILocalSymbol> GetIterationLocals(IForEachLoopOperation operation)
+    {
+        foreach (var iterationLocal in operation.Locals)
+        {
+            yield return iterationLocal;
+        }
+
+        var loopControlLocal = GetIterationLocal(operation.LoopControlVariable);
+        if (loopControlLocal is null
+            || operation.Locals.Contains(loopControlLocal, SymbolEqualityComparer.Default))
+        {
+            yield break;
+        }
+
+        yield return loopControlLocal;
+    }
+
+    private static ILocalSymbol? GetIterationLocal(IOperation operation)
+    {
+        return operation is IVariableDeclaratorOperation { Symbol: ILocalSymbol local, }
+            ? local
+            : GetReferencedLocal(operation);
+    }
+
     private static LifetimeResourceOwnershipType? GetFieldOwnership(IFieldSymbol field)
     {
-        return TryGetOwnershipTransfer(field, LifetimeOwnershipFlowType.DEFAULT, allowDefaultFlow: false, out var transfer)
-            ? ToResourceOwnership(transfer)
+        return IsExplicitlyBorrowed(field)
+            ? LifetimeResourceOwnershipType.BORROWED
             : null;
     }
 

@@ -17,6 +17,54 @@ namespace TedToolkit.Annotations.Analyzer.Lifetime.Analysis;
 internal static class LifetimeControlFlow
 {
     /// <summary>
+    /// Unwraps implicit/explicit conversions and parentheses around an operation.
+    /// </summary>
+    /// <param name="operation">The operation.</param>
+    /// <returns>The unwrapped operation.</returns>
+    internal static IOperation? UnwrapConversions(IOperation? operation)
+    {
+        while (operation is IConversionOperation or IParenthesizedOperation)
+        {
+            operation = operation is IConversionOperation conversion
+                ? conversion.Operand
+                : ((IParenthesizedOperation)operation).Operand;
+        }
+
+        return operation;
+    }
+
+    /// <summary>
+    /// Resolves whether the conditional branch of <paramref name="block"/> was taken for <paramref name="successor"/>.
+    /// </summary>
+    /// <param name="block">The source basic block.</param>
+    /// <param name="successor">The target successor ordinal.</param>
+    /// <param name="branchTaken">Whether the branch condition evaluated to true along the edge.</param>
+    /// <returns><see langword="true"/> if <paramref name="block"/> branches on a condition toward <paramref name="successor"/>.</returns>
+    internal static bool TryGetBranchTaken(BasicBlock block, int successor, out bool branchTaken)
+    {
+        if (block.BranchValue is null || block.ConditionalSuccessor is null)
+        {
+            branchTaken = false;
+            return false;
+        }
+
+        if (block.ConditionalSuccessor.Destination?.Ordinal == successor)
+        {
+            branchTaken = block.ConditionKind == ControlFlowConditionKind.WhenTrue;
+            return true;
+        }
+
+        if (block.FallThroughSuccessor?.Destination?.Ordinal == successor)
+        {
+            branchTaken = block.ConditionKind == ControlFlowConditionKind.WhenFalse;
+            return true;
+        }
+
+        branchTaken = false;
+        return false;
+    }
+
+    /// <summary>
     /// Gets or performs GetRoot.
     /// </summary>
     /// <param name="operation">The operation.</param>

@@ -92,27 +92,31 @@ internal static class LocalLifetimeAnalysis
         IReadOnlyDictionary<IMethodSymbol, HashSet<ILocalSymbol>> localFunctionReleases,
         CancellationToken cancellationToken)
     {
-        foreach (var localFunction in parentGraph.LocalFunctions)
+        void AnalyzeChild(ControlFlowGraph childGraph, IMethodSymbol childSymbol)
         {
-            var localFunctionGraph = parentGraph.GetLocalFunctionControlFlowGraph(localFunction, cancellationToken);
             AnalyzeGraph(
-                localFunctionGraph,
+                childGraph,
                 contract,
                 mode,
                 reportDiagnostic,
                 usingLocals,
                 localFunctionReleases,
-                localFunction,
+                childSymbol,
                 new(SymbolEqualityComparer.Default),
                 cancellationToken);
             AnalyzeNestedGraphs(
-                localFunctionGraph,
+                childGraph,
                 contract,
                 mode,
                 reportDiagnostic,
                 usingLocals,
                 localFunctionReleases,
                 cancellationToken);
+        }
+
+        foreach (var localFunction in parentGraph.LocalFunctions)
+        {
+            AnalyzeChild(parentGraph.GetLocalFunctionControlFlowGraph(localFunction, cancellationToken), localFunction);
         }
 
         var anonCollector = new FlowAnonymousFunctionCollector();
@@ -128,25 +132,7 @@ internal static class LocalLifetimeAnalysis
 
         foreach (var flowAnon in anonCollector.Functions)
         {
-            var anonGraph = parentGraph.GetAnonymousFunctionControlFlowGraph(flowAnon, cancellationToken);
-            AnalyzeGraph(
-                anonGraph,
-                contract,
-                mode,
-                reportDiagnostic,
-                usingLocals,
-                localFunctionReleases,
-                flowAnon.Symbol,
-                new(SymbolEqualityComparer.Default),
-                cancellationToken);
-            AnalyzeNestedGraphs(
-                anonGraph,
-                contract,
-                mode,
-                reportDiagnostic,
-                usingLocals,
-                localFunctionReleases,
-                cancellationToken);
+            AnalyzeChild(parentGraph.GetAnonymousFunctionControlFlowGraph(flowAnon, cancellationToken), flowAnon.Symbol);
         }
     }
 
@@ -447,28 +433,9 @@ internal static class LocalLifetimeAnalysis
 
     private static LifetimeObjectStore ApplyTryEdge(BasicBlock block, int successor, LifetimeObjectStore output)
     {
-        if (block.BranchValue is null || block.ConditionalSuccessor is null)
-        {
-            return output;
-        }
-
-        if (block.ConditionalSuccessor.Destination?.Ordinal == successor)
-        {
-            return LocalLifetimeWalker.ApplyTryEdge(
-                block.BranchValue,
-                branchTaken: block.ConditionKind == ControlFlowConditionKind.WhenTrue,
-                output);
-        }
-
-        if (block.FallThroughSuccessor?.Destination?.Ordinal == successor)
-        {
-            return LocalLifetimeWalker.ApplyTryEdge(
-                block.BranchValue,
-                branchTaken: block.ConditionKind == ControlFlowConditionKind.WhenFalse,
-                output);
-        }
-
-        return output;
+        return LifetimeControlFlow.TryGetBranchTaken(block, successor, out var branchTaken)
+            ? LocalLifetimeWalker.ApplyTryEdge(block.BranchValue!, branchTaken, output)
+            : output;
     }
 
     private static LifetimeObjectStore CreateInitialState(

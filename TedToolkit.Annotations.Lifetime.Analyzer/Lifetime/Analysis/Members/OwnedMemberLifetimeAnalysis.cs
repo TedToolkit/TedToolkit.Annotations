@@ -584,14 +584,11 @@ internal static class OwnedMemberLifetimeAnalysis
 
             var collectOverwrites = method.MethodKind != MethodKind.Constructor && !_releaseMethods.Contains(method);
             var isReleaseOrOverride = _releaseMethods.Contains(method) || method.IsOverride;
-            var idempotentBoolFields = isReleaseOrOverride ? CollectIdempotentBoolGuardFields(graph, _type) : [];
             var disposingParameter = DisposableContract.IsDisposeBoolMethod(method) ? method.Parameters[0] : null;
             var successors = LifetimeControlFlow.BuildSuccessors(
                 graph,
                 disposingParameter,
-                isReleaseOrOverride
-                    ? branchValue => TryEvaluateIdempotentGuard(branchValue, idempotentBoolFields, _type)
-                    : null);
+                isReleaseOrOverride ? IdempotentDisposeGuard.CreateBranchEvaluator(graph, _type) : null);
             var inputs = LifetimeControlFlow.RunWorklist(
                 graph,
                 successors,
@@ -648,26 +645,8 @@ internal static class OwnedMemberLifetimeAnalysis
 
         private ReleasedMembers ApplyNullGuardEdge(BasicBlock block, int successor, ReleasedMembers output)
         {
-            if (block.BranchValue is null || block.ConditionalSuccessor is null)
-            {
-                return output;
-            }
-
-            bool branchTaken;
-            if (block.ConditionalSuccessor.Destination?.Ordinal == successor)
-            {
-                branchTaken = block.ConditionKind == ControlFlowConditionKind.WhenTrue;
-            }
-            else if (block.FallThroughSuccessor?.Destination?.Ordinal == successor)
-            {
-                branchTaken = block.ConditionKind == ControlFlowConditionKind.WhenFalse;
-            }
-            else
-            {
-                return output;
-            }
-
-            if (!LifetimeControlFlow.TryGetNullCheckOperand(block.BranchValue, out var nullOperand, out var trueMeansNull)
+            if (!LifetimeControlFlow.TryGetBranchTaken(block, successor, out var branchTaken)
+                || !LifetimeControlFlow.TryGetNullCheckOperand(block.BranchValue, out var nullOperand, out var trueMeansNull)
                 || branchTaken != trueMeansNull
                 || ResolveMember(nullOperand, output, _candidateMembers, _recordParameterProperties, _type) is not { } member)
             {
@@ -696,12 +675,7 @@ internal static class OwnedMemberLifetimeAnalysis
         IReadOnlyDictionary<IPropertySymbol, IParameterSymbol> recordParameterProperties,
         INamedTypeSymbol ownerType)
     {
-        while (value is IConversionOperation or IParenthesizedOperation)
-        {
-            value = value is IConversionOperation conversion
-                ? conversion.Operand
-                : ((IParenthesizedOperation)value).Operand;
-        }
+        value = LifetimeControlFlow.UnwrapConversions(value);
 
         if (value is IFlowCaptureReferenceOperation captureRef
             && state.FlowCaptures.TryGetValue(captureRef.Id, out var captured))
@@ -725,193 +699,6 @@ internal static class OwnedMemberLifetimeAnalysis
         }
 
         return aliased;
-    }
-
-    private static HashSet<IFieldSymbol> CollectIdempotentBoolGuardFields(ControlFlowGraph graph, INamedTypeSymbol ownerType)
-    {
-        var setTrue = new HashSet<IFieldSymbol>(SymbolEqualityComparer.Default);
-        var resetFalse = new HashSet<IFieldSymbol>(SymbolEqualityComparer.Default);
-        var collector = new BoolGuardAssignmentCollector(ownerType, setTrue, resetFalse);
-        foreach (var block in graph.Blocks)
-        {
-            foreach (var operation in block.Operations)
-            {
-                collector.Visit(operation);
-            }
-
-            collector.Visit(block.BranchValue);
-        }
-
-        setTrue.ExceptWith(resetFalse);
-        return setTrue;
-    }
-
-    private static bool? TryEvaluateIdempotentGuard(
-        IOperation? operation,
-        HashSet<IFieldSymbol> guardBoolFields,
-        INamedTypeSymbol ownerType)
-    {
-        while (operation is IConversionOperation or IParenthesizedOperation)
-        {
-            operation = operation is IConversionOperation conversion
-                ? conversion.Operand
-                : ((IParenthesizedOperation)operation).Operand;
-        }
-
-        switch (operation)
-        {
-            case IUnaryOperation { OperatorKind: UnaryOperatorKind.Not, } unary:
-                return TryEvaluateIdempotentGuard(unary.Operand, guardBoolFields, ownerType) is { } inner ? !inner : null;
-
-            case IFieldReferenceOperation fieldRef
-                when LifetimeContractSemantics.IsCurrentInstanceReference(fieldRef.Instance, ownerType)
-                && guardBoolFields.Contains(fieldRef.Field):
-                return false;
-
-            case IBinaryOperation { OperatorKind: BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals, } binary:
-                var isEquals = binary.OperatorKind == BinaryOperatorKind.Equals;
-                if (TryEvaluateBoolGuardBinary(binary.LeftOperand, binary.RightOperand, guardBoolFields, ownerType, isEquals, out var bRes)
-                    || TryEvaluateBoolGuardBinary(binary.RightOperand, binary.LeftOperand, guardBoolFields, ownerType, isEquals, out bRes))
-                {
-                    return bRes;
-                }
-
-                if (TryEvaluateInterlockedBinary(binary.LeftOperand, binary.RightOperand, ownerType, isEquals, out var iRes)
-                    || TryEvaluateInterlockedBinary(binary.RightOperand, binary.LeftOperand, ownerType, isEquals, out iRes))
-                {
-                    return iRes;
-                }
-
-                return null;
-
-            default:
-                return null;
-        }
-    }
-
-    private static bool TryEvaluateBoolGuardBinary(
-        IOperation expr,
-        IOperation constant,
-        HashSet<IFieldSymbol> guardBoolFields,
-        INamedTypeSymbol ownerType,
-        bool isEquals,
-        out bool result)
-    {
-        if (constant.ConstantValue is { HasValue: true, Value: bool constantValue, }
-            && TryEvaluateIdempotentGuard(expr, guardBoolFields, ownerType) is { } evaluated)
-        {
-            var equal = evaluated == constantValue;
-            result = isEquals ? equal : !equal;
-            return true;
-        }
-
-        result = false;
-        return false;
-    }
-
-    private static bool TryEvaluateInterlockedBinary(
-        IOperation expr,
-        IOperation constant,
-        INamedTypeSymbol ownerType,
-        bool isEquals,
-        out bool result)
-    {
-        if (TryGetIntConstant(constant, out var constantValue) && IsInterlockedDisposeGuardCall(expr, ownerType))
-        {
-            var equal = constantValue == 0;
-            result = isEquals ? equal : !equal;
-            return true;
-        }
-
-        result = false;
-        return false;
-    }
-
-    private static bool IsInterlockedDisposeGuardCall(IOperation? operation, INamedTypeSymbol ownerType)
-    {
-        while (operation is IConversionOperation or IParenthesizedOperation)
-        {
-            operation = operation is IConversionOperation conversion
-                ? conversion.Operand
-                : ((IParenthesizedOperation)operation).Operand;
-        }
-
-        if (operation is not IInvocationOperation invocation
-            || invocation.TargetMethod.ContainingType?.Name != "Interlocked"
-            || invocation.TargetMethod.ContainingType.ContainingNamespace?.ToDisplayString() != "System.Threading")
-        {
-            return false;
-        }
-
-        if (invocation.Arguments.Length == 2
-            && invocation.TargetMethod.Name == "Exchange"
-            && IsInstanceGuardField(invocation.Arguments[0].Value, ownerType)
-            && TryGetIntConstant(invocation.Arguments[1].Value, out var exchangeValue))
-        {
-            return exchangeValue != 0;
-        }
-
-        return invocation.Arguments.Length == 3
-            && invocation.TargetMethod.Name == "CompareExchange"
-            && IsInstanceGuardField(invocation.Arguments[0].Value, ownerType)
-            && TryGetIntConstant(invocation.Arguments[1].Value, out var swapValue)
-            && swapValue != 0
-            && TryGetIntConstant(invocation.Arguments[2].Value, out var comparand)
-            && comparand == 0;
-    }
-
-    private static bool IsInstanceGuardField(IOperation operation, INamedTypeSymbol ownerType)
-    {
-        while (operation is IConversionOperation or IParenthesizedOperation)
-        {
-            operation = operation is IConversionOperation conversion
-                ? conversion.Operand
-                : ((IParenthesizedOperation)operation).Operand;
-        }
-
-        return operation is IFieldReferenceOperation fieldRef
-            && !fieldRef.Field.IsStatic
-            && LifetimeContractSemantics.IsCurrentInstanceReference(fieldRef.Instance, ownerType);
-    }
-
-    private static bool TryGetIntConstant(IOperation operation, out long value)
-    {
-        if (operation.ConstantValue is { HasValue: true, Value: int or long, })
-        {
-            value = operation.ConstantValue.Value is int intValue ? intValue : (long)operation.ConstantValue.Value;
-            return true;
-        }
-
-        value = 0;
-        return false;
-    }
-
-    private sealed class BoolGuardAssignmentCollector(
-        INamedTypeSymbol ownerType,
-        HashSet<IFieldSymbol> setTrue,
-        HashSet<IFieldSymbol> resetFalse) : OperationWalker
-    {
-        public override void VisitSimpleAssignment(ISimpleAssignmentOperation operation)
-        {
-            base.VisitSimpleAssignment(operation);
-            if (operation.Target is not IFieldReferenceOperation fieldRef
-                || fieldRef.Field.IsStatic
-                || fieldRef.Field.Type.SpecialType != SpecialType.System_Boolean
-                || !LifetimeContractSemantics.IsCurrentInstanceReference(fieldRef.Instance, ownerType)
-                || operation.Value.ConstantValue is not { HasValue: true, Value: bool assigned, })
-            {
-                return;
-            }
-
-            if (assigned)
-            {
-                setTrue.Add(fieldRef.Field);
-            }
-            else
-            {
-                resetFalse.Add(fieldRef.Field);
-            }
-        }
     }
 
     /// <summary>
@@ -980,14 +767,8 @@ internal static class OwnedMemberLifetimeAnalysis
         {
             return Released.SetEquals(other.Released)
                 && CalledMethods.SetEquals(other.CalledMethods)
-                && MemberAliases.Count == other.MemberAliases.Count
-                && MemberAliases.All(pair =>
-                    other.MemberAliases.TryGetValue(pair.Key, out var member)
-                    && SymbolEqualityComparer.Default.Equals(pair.Value, member))
-                && FlowCaptures.Count == other.FlowCaptures.Count
-                && FlowCaptures.All(pair =>
-                    other.FlowCaptures.TryGetValue(pair.Key, out var member)
-                    && SymbolEqualityComparer.Default.Equals(pair.Value, member));
+                && SymbolMapEquals(MemberAliases, other.MemberAliases)
+                && SymbolMapEquals(FlowCaptures, other.FlowCaptures);
         }
 
         /// <summary>
@@ -1001,25 +782,35 @@ internal static class OwnedMemberLifetimeAnalysis
             var result = first.Clone();
             result.Released.IntersectWith(second.Released);
             result.CalledMethods.IntersectWith(second.CalledMethods);
-            foreach (var pair in result.MemberAliases.ToList())
-            {
-                if (!second.MemberAliases.TryGetValue(pair.Key, out var member)
-                    || !SymbolEqualityComparer.Default.Equals(pair.Value, member))
-                {
-                    result.MemberAliases.Remove(pair.Key);
-                }
-            }
-
-            foreach (var pair in result.FlowCaptures.ToList())
-            {
-                if (!second.FlowCaptures.TryGetValue(pair.Key, out var member)
-                    || !SymbolEqualityComparer.Default.Equals(pair.Value, member))
-                {
-                    result.FlowCaptures.Remove(pair.Key);
-                }
-            }
-
+            IntersectSymbolMap(result.MemberAliases, second.MemberAliases);
+            IntersectSymbolMap(result.FlowCaptures, second.FlowCaptures);
             return result;
+        }
+
+        private static bool SymbolMapEquals<TKey>(
+            Dictionary<TKey, ISymbol> first,
+            Dictionary<TKey, ISymbol> second)
+            where TKey : notnull
+        {
+            return first.Count == second.Count
+                && first.All(pair =>
+                    second.TryGetValue(pair.Key, out var member)
+                    && SymbolEqualityComparer.Default.Equals(pair.Value, member));
+        }
+
+        private static void IntersectSymbolMap<TKey>(
+            Dictionary<TKey, ISymbol> target,
+            Dictionary<TKey, ISymbol> other)
+            where TKey : notnull
+        {
+            foreach (var pair in target.ToList())
+            {
+                if (!other.TryGetValue(pair.Key, out var member)
+                    || !SymbolEqualityComparer.Default.Equals(pair.Value, member))
+                {
+                    target.Remove(pair.Key);
+                }
+            }
         }
     }
 
@@ -1317,14 +1108,12 @@ internal static class OwnedMemberLifetimeAnalysis
 
         private bool IsOwnedValue(IOperation value)
         {
-            while (value is IConversionOperation or IParenthesizedOperation)
+            if (LifetimeControlFlow.UnwrapConversions(value) is not { } unwrapped)
             {
-                value = value is IConversionOperation conversion
-                    ? conversion.Operand
-                    : ((IParenthesizedOperation)value).Operand;
+                return false;
             }
 
-            if (value is IObjectCreationOperation creation
+            if (unwrapped is IObjectCreationOperation creation
                 && creation.Type is not null
                 && contract.IsDisposable(creation.Type)
                 && !BuiltInContracts.IsExemptDisposableType(creation.Type))
@@ -1332,12 +1121,12 @@ internal static class OwnedMemberLifetimeAnalysis
                 return true;
             }
 
-            if (value is IInvocationOperation invocation && LifetimeContractSemantics.IsReturnOwned(invocation.TargetMethod, contract))
+            if (unwrapped is IInvocationOperation invocation && LifetimeContractSemantics.IsReturnOwned(invocation.TargetMethod, contract))
             {
                 return true;
             }
 
-            var param = LifetimeContractSemantics.GetReferencedParameter(value);
+            var param = LifetimeContractSemantics.GetReferencedParameter(unwrapped);
             return param is not null && LifetimeContractSemantics.IsTransferredInput(param);
         }
     }

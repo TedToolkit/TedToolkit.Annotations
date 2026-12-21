@@ -68,7 +68,7 @@ public sealed class RaiiGuard<T> : IDisposable where T : IDisposable
     public void Dispose() => _value.Dispose();
 }
 
-void NllExample(RaiiGuard<MemoryStream> guard)
+void NllExample([Owned] RaiiGuard<MemoryStream> guard)
 {
     var b1 = guard.Value;
     var b2 = guard.Value; // Multiple simultaneous borrows are allowed.
@@ -85,6 +85,15 @@ public sealed class ReadOnlyView { }
 
 public sealed class DisposableReader([Borrow] Stream stream) : IDisposable
 {
+    public void Dispose() { }
+}
+
+public sealed class ViewHost : IDisposable
+{
+    // Combines `this` and `other` as borrow hosts.
+    [return: Borrow(IncludeThis = true)]
+    public ReadOnlyView Combine([Borrow] ReadOnlyView other) => new();
+
     public void Dispose() { }
 }
 
@@ -184,7 +193,7 @@ public sealed class Runner
 
 ## Configuration
 
-Control analyzer strictness per-file or globally in `.editorconfig` or MSBuild:
+Control analyzer strictness per-file or globally in `.editorconfig`:
 
 ```ini
 [*.cs]

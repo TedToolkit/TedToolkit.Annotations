@@ -78,12 +78,12 @@ internal sealed class LocalLifetimeWalker(
         var branchEntry = State.Clone();
 
         Visit(operation.WhenTrue);
-        HandleTryPatternBranch(operation.Condition, branchTaken: true);
+        ApplyTryConditionToStore(operation.Condition, branchTaken: true, State);
         var whenTrue = State.Clone();
 
         State.ReplaceWith(branchEntry);
         Visit(operation.WhenFalse);
-        HandleTryPatternBranch(operation.Condition, branchTaken: false);
+        ApplyTryConditionToStore(operation.Condition, branchTaken: false, State);
         var whenFalse = State.Clone();
 
         State.ReplaceWith(LifetimeObjectStore.Merge(whenTrue, whenFalse));
@@ -380,6 +380,7 @@ internal sealed class LocalLifetimeWalker(
         }
 
         State.ObserveAsyncDisposeResult(returnedValue);
+        ObserveInlineReturnedAsyncDispose(returnedValue);
 
         if (!State.TryResolveLifetimeObject(returnedValue, out var resource))
         {
@@ -768,6 +769,8 @@ internal sealed class LocalLifetimeWalker(
                 // Check constructor [Borrow(nameof(param))]
                 if (LifetimeContractSemantics.TryGetBorrowSpec(creation.Constructor, out var ctorBorrow))
                 {
+                    var isDisposableWrapper = contract.IsDisposable(creation.Type!)
+                        && !BuiltInContracts.IsExemptDisposableType(creation.Type);
                     created = CreateBorrowObject(
                         targetSymbol,
                         creationLocation,
@@ -775,7 +778,8 @@ internal sealed class LocalLifetimeWalker(
                         ctorBorrow,
                         creation.Constructor,
                         creation.Arguments,
-                        instance: null);
+                        instance: null,
+                        isOwnedWrapper: isDisposableWrapper);
                     return true;
                 }
 
@@ -982,6 +986,14 @@ internal sealed class LocalLifetimeWalker(
                     hostObj.Symbol,
                     hostObj.Symbol is ILocalSymbol,
                     borrowLocation);
+                foreach (var transitiveHost in hostObj.BorrowHosts)
+                {
+                    borrowObj.AddBorrowHost(
+                        transitiveHost.HostIdentity,
+                        transitiveHost.HostSymbol,
+                        transitiveHost.HostIsLocal,
+                        borrowLocation);
+                }
             }
         }
 
@@ -1001,14 +1013,15 @@ internal sealed class LocalLifetimeWalker(
             return null;
         }
 
-        // Non-disposable hosts (like Buffer) can be borrowed from; track them lazily as borrowed/hostable.
+        // Non-disposable hosts (like Buffer) can be borrowed from; track them lazily without requiring release.
         var hostObj = State.Create(
             symbol,
             symbol.Locations.FirstOrDefault() ?? hostOp.Syntax.GetLocation(),
             isUsing: symbol is ILocalSymbol local && State.IsUsingLocal(local),
             isBorrowed: symbol is IParameterSymbol,
             isStaticBorrow: false,
-            isFromAnnotatedOrBuiltIn: true);
+            isFromAnnotatedOrBuiltIn: true,
+            requiresRelease: false);
         State.Set(symbol, hostObj);
         return hostObj;
     }
@@ -1154,41 +1167,8 @@ internal sealed class LocalLifetimeWalker(
         {
             if (State.TryGet(local, out var resource))
             {
+                CheckHostBorrowsBeforeMutation(resource, operation, operation.Syntax.GetLocation());
                 resource.Release();
-            }
-        }
-    }
-
-    private void HandleTryPatternBranch(IOperation? condition, bool branchTaken)
-    {
-        var unwrapped = condition;
-        var negated = false;
-        while (unwrapped is IUnaryOperation { OperatorKind: UnaryOperatorKind.Not, } notOp)
-        {
-            negated = !negated;
-            unwrapped = notOp.Operand;
-        }
-
-        if (unwrapped is not IInvocationOperation invocation)
-        {
-            return;
-        }
-
-        var effectiveReturn = negated ? !branchTaken : branchTaken;
-        foreach (var arg in invocation.Arguments)
-        {
-            if (arg.Parameter is not { RefKind: RefKind.Out, } param
-                || !LifetimeContractSemantics.TryGetOwnedSpec(param, out var spec)
-                || !spec.HasReturnCondition
-                || spec.ReturnValue == effectiveReturn)
-            {
-                continue;
-            }
-
-            var targetSymbol = LifetimeContractSemantics.GetReferencedSymbol(arg.Value);
-            if (targetSymbol is not null && State.TryGet(targetSymbol, out var resource))
-            {
-                resource.Release(allowUsingScopeExit: true);
             }
         }
     }
@@ -1204,6 +1184,25 @@ internal sealed class LocalLifetimeWalker(
         }
 
         State.SetAsyncDisposeResult(local, resource);
+    }
+
+    private void ObserveInlineReturnedAsyncDispose(IOperation returnedValue)
+    {
+        var current = State.Resolve(returnedValue);
+        while (current is IInvocationOperation { TargetMethod.Name: "ConfigureAwait" or "AsTask" or "Preserve", Instance: { } inner, })
+        {
+            current = State.Resolve(inner);
+        }
+
+        if (current is not IInvocationOperation invocation
+            || !contract.IsAsynchronousRelease(invocation.TargetMethod)
+            || !(LifetimeContractSemantics.GetReferencedSymbol(invocation.Instance) is { } instanceSym)
+            || !State.TryGet(instanceSym, out var resource))
+        {
+            return;
+        }
+
+        resource.ObserveAsyncDispose();
     }
 
     private static bool IsAsyncResultObservedInline(IInvocationOperation operation)

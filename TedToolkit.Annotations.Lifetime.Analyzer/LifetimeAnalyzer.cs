@@ -63,18 +63,13 @@ public sealed class LifetimeAnalyzer : DiagnosticAnalyzer
 
     private static void RegisterLifetimeAnalysis(CompilationStartAnalysisContext context)
     {
-        var mode = LifetimeAnalysisOptions.GetMode(context.Options.AnalyzerConfigOptionsProvider);
-        if (mode == LifetimeAnalysisMode.Disabled)
-        {
-            return;
-        }
-
         var contract = DisposableContract.Create(context.Compilation);
         if (!contract.IsAvailable)
         {
             return;
         }
 
+        var optionsProvider = context.Options.AnalyzerConfigOptionsProvider;
         var analyzedRoots = new ConcurrentDictionary<(SyntaxTree Tree, int Start, int Length), byte>();
         var localDiagnostics = new ConcurrentBag<Diagnostic>();
 
@@ -83,6 +78,12 @@ public sealed class LifetimeAnalyzer : DiagnosticAnalyzer
             foreach (var operationBlock in blockContext.OperationBlocks)
             {
                 var root = LocalLifetimeAnalysis.GetRoot(operationBlock);
+                var mode = LifetimeAnalysisOptions.GetMode(optionsProvider, root.Syntax.SyntaxTree);
+                if (mode == LifetimeAnalysisMode.Disabled)
+                {
+                    continue;
+                }
+
                 var rootKey = (root.Syntax.SyntaxTree, root.Syntax.SpanStart, root.Syntax.Span.Length);
                 if (!analyzedRoots.TryAdd(rootKey, 0))
                 {
@@ -108,6 +109,6 @@ public sealed class LifetimeAnalyzer : DiagnosticAnalyzer
         });
 
         LifetimeContractValidator.Register(context);
-        OwnedMemberLifetimeAnalysis.Register(context, contract, mode);
+        OwnedMemberLifetimeAnalysis.Register(context, contract);
     }
 }

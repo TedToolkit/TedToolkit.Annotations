@@ -164,4 +164,137 @@ internal sealed class BorrowLifetimeNllTests
         await Assert.That(diagnostics.Count).IsEqualTo(1);
         await Assert.That(diagnostics[0].Id).IsEqualTo("TAL008");
     }
+
+    /// <summary>
+    /// Verifies transitive borrows propagate host lifetime constraints under NLL.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_enforce_transitive_borrows_and_allow_non_disposable_local_host()
+    {
+        const string source = """
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class View { public void Touch() { } }
+            public sealed class Buffer { }
+
+            public static class Views
+            {
+                [return: Borrow(nameof(stream))]
+                public static View FromStream(Stream stream) => new();
+
+                [return: Borrow(nameof(view))]
+                public static View Derive(View view) => view;
+
+                [return: Borrow(nameof(buffer))]
+                public static View Slice(Buffer buffer) => new();
+            }
+
+            public sealed class C
+            {
+                public void TransitiveViolation()
+                {
+                    var ms = new MemoryStream();
+                    var v1 = Views.FromStream(ms);
+                    var v2 = Views.Derive(v1);
+                    ms.Dispose();
+                    v2.Touch();
+                }
+
+                public void TransitiveValidNll()
+                {
+                    var ms = new MemoryStream();
+                    var v1 = Views.FromStream(ms);
+                    var v2 = Views.Derive(v1);
+                    v2.Touch();
+                    ms.Dispose();
+                }
+
+                public void NonDisposableLocalHost()
+                {
+                    var buf = new Buffer();
+                    var view = Views.Slice(buf);
+                    view.Touch();
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(1);
+        await Assert.That(diagnostics[0].Id).IsEqualTo("TAL009");
+    }
+
+    /// <summary>
+    /// Verifies disposable constructor borrow wrappers, direct property returns, and multi-source borrows.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_support_disposable_borrow_constructor_direct_property_return_and_multi_source()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class DisposableReader : IDisposable
+            {
+                [Borrow(nameof(stream))]
+                public DisposableReader(Stream stream) { }
+
+                public void Read() { }
+                public void Dispose() { }
+            }
+
+            public sealed class Holder : IDisposable
+            {
+                [Owned] private readonly MemoryStream _s = new();
+                [Borrow] public MemoryStream Value => _s;
+                public void Dispose() => _s.Dispose();
+            }
+
+            public static class Picker
+            {
+                [return: Borrow(nameof(a), nameof(b))]
+                public static MemoryStream Pick(MemoryStream a, MemoryStream b) => a;
+            }
+
+            public sealed class C
+            {
+                public void ValidWrapper()
+                {
+                    using var ms = new MemoryStream();
+                    using var reader = new DisposableReader(ms);
+                    reader.Read();
+                }
+
+                public void HostDisposedWhileWrapperLive()
+                {
+                    var ms = new MemoryStream();
+                    using var reader = new DisposableReader(ms);
+                    ms.Dispose();
+                    reader.Read();
+                }
+
+                public MemoryStream DirectPropertyEscape()
+                {
+                    using var h = new Holder();
+                    return h.Value;
+                }
+
+                public void MultiSourceViolation()
+                {
+                    using var a = new MemoryStream();
+                    var b = new MemoryStream();
+                    var picked = Picker.Pick(a, b);
+                    b.Dispose();
+                    _ = picked.Length;
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        var tal009 = diagnostics.Where(d => d.Id == "TAL009").ToList();
+        await Assert.That(tal009.Count).IsEqualTo(3);
+    }
 }

@@ -60,13 +60,12 @@ internal static class LocalLifetimeAnalysis
 
         var localFunctionReleases = LocalFunctionReleaseAnalysis.Analyze(graph, contract, cancellationToken);
         var guaranteedReleaseSymbols = CollectGuaranteedReleaseSymbols(graph, contract);
-        var diagnostics = new List<Diagnostic>();
 
         AnalyzeGraph(
             graph,
             contract,
             mode,
-            diagnostics.Add,
+            reportDiagnostic,
             CollectUsingLocals(root),
             localFunctionReleases,
             owningMethod,
@@ -80,17 +79,12 @@ internal static class LocalLifetimeAnalysis
                 localFunctionGraph,
                 contract,
                 mode,
-                diagnostics.Add,
+                reportDiagnostic,
                 [],
                 localFunctionReleases,
                 localFunction,
                 new(SymbolEqualityComparer.Default),
                 cancellationToken);
-        }
-
-        foreach (var diagnostic in diagnostics.Where(d => !IsGuaranteedLoopLeak(d, guaranteedReleaseSymbols)))
-        {
-            reportDiagnostic(diagnostic);
         }
     }
 
@@ -363,13 +357,6 @@ internal static class LocalLifetimeAnalysis
         }
 
         return false;
-    }
-
-    private static bool IsGuaranteedLoopLeak(Diagnostic diagnostic, HashSet<ISymbol> guaranteedReleaseSymbols)
-    {
-        return diagnostic.Id == LifetimeDiagnostics.UNRELEASED_RESOURCE_ID
-            && diagnostic.Properties.TryGetValue("SymbolName", out var symbolName)
-            && guaranteedReleaseSymbols.Any(s => string.Equals(s.Name, symbolName, StringComparison.Ordinal));
     }
 
     /// <summary>

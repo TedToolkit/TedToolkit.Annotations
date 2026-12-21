@@ -268,4 +268,53 @@ internal sealed class AffineOwnershipTests
         var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
         await Assert.That(diagnostics.Any(d => d.Id == "TAL007")).IsTrue();
     }
+
+    /// <summary>
+    /// Verifies local overwrite (<c>TAL006</c>), conditional branch leak, and observed <c>DisposeAsync</c>.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_detect_local_overwrite_branch_leak_and_observed_async_dispose()
+    {
+        const string source = """
+            using System.IO;
+            using System.Threading.Tasks;
+
+            public sealed class C
+            {
+                public void OverwriteLocal()
+                {
+                    var ms = new MemoryStream();
+                    ms = new MemoryStream();
+                    ms.Dispose();
+                }
+
+                public void BranchLeak(bool flag)
+                {
+                    var ms = new MemoryStream();
+                    if (flag)
+                    {
+                        ms.Dispose();
+                    }
+                }
+
+                public async Task ObservedAsync()
+                {
+                    var ms = new MemoryStream();
+                    await ms.DisposeAsync().ConfigureAwait(false);
+                }
+
+                public ValueTask ReturnedAsync()
+                {
+                    var ms = new MemoryStream();
+                    return ms.DisposeAsync();
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Any(d => d.Id == "TAL006")).IsTrue();
+        await Assert.That(diagnostics.Any(d => d.Id == "TAL004")).IsTrue();
+        await Assert.That(diagnostics.Any(d => d.Id == "TAL007")).IsFalse();
+    }
 }

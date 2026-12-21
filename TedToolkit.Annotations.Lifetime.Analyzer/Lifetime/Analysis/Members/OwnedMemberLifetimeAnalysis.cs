@@ -27,12 +27,11 @@ internal static class OwnedMemberLifetimeAnalysis
     /// </summary>
     /// <param name="context">The context.</param>
     /// <param name="contract">The contract.</param>
-    /// <param name="mode">The mode.</param>
     internal static void Register(
         CompilationStartAnalysisContext context,
-        DisposableContract contract,
-        LifetimeAnalysisMode mode)
+        DisposableContract contract)
     {
+        var optionsProvider = context.Options.AnalyzerConfigOptionsProvider;
         var states = new ConcurrentDictionary<INamedTypeSymbol, State>(SymbolEqualityComparer.Default);
         var hierarchyCalls = new ConcurrentDictionary<IMethodSymbol, ConcurrentBag<IMethodSymbol>>(
             SymbolEqualityComparer.Default);
@@ -45,6 +44,12 @@ internal static class OwnedMemberLifetimeAnalysis
                     return;
                 }
 
+                var mode = LifetimeAnalysisOptions.GetMode(optionsProvider, type.Locations.FirstOrDefault()?.SourceTree);
+                if (mode == LifetimeAnalysisMode.Disabled)
+                {
+                    return;
+                }
+
                 states.GetOrAdd(type.OriginalDefinition, original => new(original, contract, mode));
             },
             SymbolKind.NamedType);
@@ -53,6 +58,14 @@ internal static class OwnedMemberLifetimeAnalysis
         {
             var containingType = blockContext.OwningSymbol?.ContainingType?.OriginalDefinition;
             if (containingType is not { TypeKind: TypeKind.Class or TypeKind.Struct, })
+            {
+                return;
+            }
+
+            var tree = blockContext.OperationBlocks.FirstOrDefault()?.Syntax.SyntaxTree
+                ?? containingType.Locations.FirstOrDefault()?.SourceTree;
+            var mode = LifetimeAnalysisOptions.GetMode(optionsProvider, tree);
+            if (mode == LifetimeAnalysisMode.Disabled)
             {
                 return;
             }

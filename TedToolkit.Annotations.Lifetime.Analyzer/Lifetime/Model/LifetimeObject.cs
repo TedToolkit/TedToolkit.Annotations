@@ -24,8 +24,9 @@ internal sealed class LifetimeObject
     /// <param name="isUsing">The isUsing.</param>
     /// <param name="isBorrowed">The isBorrowed.</param>
     /// <param name="isStaticBorrow">The isStaticBorrow.</param>
-    /// <param name="isFromAnnotatedOrBuiltIn">The isFromAnnotatedOrBuiltIn.</param>
-    /// <param name="identity">The identity.</param>
+    /// <param name="isFromAnnotatedOrBuiltIn">Whether the resource originates from an annotated or built-in contract.</param>
+    /// <param name="identity">The logical resource identity.</param>
+    /// <param name="requiresRelease">Whether leaving scope without release constitutes a leak.</param>
     internal LifetimeObject(
         ISymbol symbol,
         Location creationLocation,
@@ -33,7 +34,8 @@ internal sealed class LifetimeObject
         bool isBorrowed,
         bool isStaticBorrow,
         bool isFromAnnotatedOrBuiltIn,
-        int identity)
+        int identity,
+        bool requiresRelease = true)
     {
         Symbol = symbol;
         CreationLocation = creationLocation;
@@ -42,6 +44,7 @@ internal sealed class LifetimeObject
         IsStaticBorrow = isStaticBorrow;
         IsFromAnnotatedOrBuiltIn = isFromAnnotatedOrBuiltIn;
         Identity = identity;
+        RequiresRelease = requiresRelease && !isBorrowed && !isStaticBorrow;
         _state = isBorrowed || isStaticBorrow ? LifetimeObjectStateType.BORROWED : LifetimeObjectStateType.OWNED;
     }
 
@@ -54,10 +57,10 @@ internal sealed class LifetimeObject
         IsStaticBorrow = source.IsStaticBorrow;
         IsFromAnnotatedOrBuiltIn = source.IsFromAnnotatedOrBuiltIn;
         Identity = source.Identity;
+        RequiresRelease = source.RequiresRelease;
         _state = source._state;
         PendingAsyncDisposeLocation = source.PendingAsyncDisposeLocation;
         IsReleasedByGuaranteedLoop = source.IsReleasedByGuaranteedLoop;
-        IsExplicitlyReleased = source.IsExplicitlyReleased;
         BorrowHosts.AddRange(source.BorrowHosts);
     }
 
@@ -97,19 +100,19 @@ internal sealed class LifetimeObject
     internal int Identity { get; }
 
     /// <summary>
-    /// Gets or performs PendingAsyncDisposeLocation.
+    /// Gets a value indicating whether leaving scope without release constitutes a leak.
+    /// </summary>
+    internal bool RequiresRelease { get; }
+
+    /// <summary>
+    /// Gets the location of an unobserved <c>DisposeAsync()</c> call, if any.
     /// </summary>
     internal Location? PendingAsyncDisposeLocation { get; private set; }
 
     /// <summary>
-    /// Gets or performs IsReleasedByGuaranteedLoop.
+    /// Gets a value indicating whether a guaranteed loop releases this resource.
     /// </summary>
     internal bool IsReleasedByGuaranteedLoop { get; private set; }
-
-    /// <summary>
-    /// Gets or performs IsExplicitlyReleased.
-    /// </summary>
-    internal bool IsExplicitlyReleased { get; private set; }
 
     /// <summary>
     /// Gets the host identities that this borrow depends on (empty for owned or static borrows).
@@ -139,30 +142,11 @@ internal sealed class LifetimeObject
     }
 
     /// <summary>
-    /// Gets or performs IsOwnedActive.
-    /// </summary>
-    internal bool IsOwnedActive
-    {
-        get
-        {
-            return !IsBorrowed && !IsStaticBorrow && (_state & LifetimeObjectStateType.OWNED) != 0;
-        }
-    }
-
-    /// <summary>
-    /// Gets or performs MarkUsing.
+    /// Marks the resource as managed by a <c>using</c> scope.
     /// </summary>
     internal void MarkUsing()
     {
         IsUsing = true;
-    }
-
-    /// <summary>
-    /// Gets or performs MarkScopeUsingEnded.
-    /// </summary>
-    internal void MarkScopeUsingEnded()
-    {
-        _state = LifetimeObjectStateType.RELEASED;
     }
 
     /// <summary>
@@ -175,19 +159,11 @@ internal sealed class LifetimeObject
     }
 
     /// <summary>
-    /// Gets or performs ObserveAsyncDispose.
+    /// Observes the pending asynchronous disposal.
     /// </summary>
     internal void ObserveAsyncDispose()
     {
         PendingAsyncDisposeLocation = null;
-    }
-
-    /// <summary>
-    /// Gets or performs MarkReleasedByGuaranteedLoop.
-    /// </summary>
-    internal void MarkReleasedByGuaranteedLoop()
-    {
-        IsReleasedByGuaranteedLoop = true;
     }
 
     /// <summary>
@@ -235,7 +211,6 @@ internal sealed class LifetimeObject
         }
 
         _state = LifetimeObjectStateType.RELEASED;
-        IsExplicitlyReleased = true;
         return LifetimeTransitionResultType.SUCCEEDED;
     }
 
@@ -291,7 +266,12 @@ internal sealed class LifetimeObject
     /// <returns>The result.</returns>
     internal LifetimeTransitionResultType CompleteScope()
     {
-        if (IsBorrowed || IsStaticBorrow || IsUsing || IsReleasedByGuaranteedLoop || (_state & LifetimeObjectStateType.OWNED) == 0)
+        if (!RequiresRelease
+            || IsBorrowed
+            || IsStaticBorrow
+            || IsUsing
+            || IsReleasedByGuaranteedLoop
+            || (_state & LifetimeObjectStateType.OWNED) == 0)
         {
             return LifetimeTransitionResultType.SUCCEEDED;
         }
@@ -332,7 +312,6 @@ internal sealed class LifetimeObject
 
         _state |= other._state;
         IsUsing |= other.IsUsing;
-        IsExplicitlyReleased |= other.IsExplicitlyReleased;
         PendingAsyncDisposeLocation ??= other.PendingAsyncDisposeLocation;
         IsReleasedByGuaranteedLoop |= other.IsReleasedByGuaranteedLoop;
         foreach (var host in other.BorrowHosts)
@@ -342,7 +321,7 @@ internal sealed class LifetimeObject
     }
 
     /// <summary>
-    /// Gets or performs HasSameState.
+    /// Compares abstract state for CFG fixed-point convergence.
     /// </summary>
     /// <param name="other">The other.</param>
     /// <returns>The result.</returns>
@@ -353,7 +332,7 @@ internal sealed class LifetimeObject
             && IsUsing == other.IsUsing
             && IsBorrowed == other.IsBorrowed
             && IsStaticBorrow == other.IsStaticBorrow
-            && IsExplicitlyReleased == other.IsExplicitlyReleased
+            && RequiresRelease == other.RequiresRelease
             && Equals(PendingAsyncDisposeLocation, other.PendingAsyncDisposeLocation)
             && IsReleasedByGuaranteedLoop == other.IsReleasedByGuaranteedLoop
             && BorrowHosts.Count == other.BorrowHosts.Count;

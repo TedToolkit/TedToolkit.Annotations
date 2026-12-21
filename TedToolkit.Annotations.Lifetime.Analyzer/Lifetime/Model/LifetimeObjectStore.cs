@@ -82,6 +82,7 @@ internal sealed class LifetimeObjectStore
     /// <param name="isBorrowed">The isBorrowed.</param>
     /// <param name="isStaticBorrow">The isStaticBorrow.</param>
     /// <param name="isFromAnnotatedOrBuiltIn">The isFromAnnotatedOrBuiltIn.</param>
+    /// <param name="requiresRelease">Whether leaving scope without release constitutes a leak.</param>
     /// <returns>The result.</returns>
     internal LifetimeObject Create(
         ISymbol symbol,
@@ -89,7 +90,8 @@ internal sealed class LifetimeObjectStore
         bool isUsing,
         bool isBorrowed,
         bool isStaticBorrow = false,
-        bool isFromAnnotatedOrBuiltIn = false)
+        bool isFromAnnotatedOrBuiltIn = false,
+        bool requiresRelease = true)
     {
         var resource = new LifetimeObject(
             symbol,
@@ -98,7 +100,8 @@ internal sealed class LifetimeObjectStore
             isBorrowed,
             isStaticBorrow,
             isFromAnnotatedOrBuiltIn,
-            _identities.GetIdentity(creationLocation));
+            _identities.GetIdentity(creationLocation),
+            requiresRelease);
         if (_guaranteedReleaseSymbols.Contains(symbol))
         {
             _identities.MarkGuaranteedRelease(resource.Identity);
@@ -244,16 +247,7 @@ internal sealed class LifetimeObjectStore
     }
 
     /// <summary>
-    /// Gets or performs MarkGuaranteedLoopRelease.
-    /// </summary>
-    /// <param name="resource">The resource.</param>
-    internal void MarkGuaranteedLoopRelease(LifetimeObject resource)
-    {
-        _identities.MarkGuaranteedRelease(resource.Identity);
-    }
-
-    /// <summary>
-    /// Gets or performs IsGuaranteedReleased.
+    /// Determines whether a guaranteed loop releases <paramref name="resource"/>.
     /// </summary>
     /// <param name="resource">The resource.</param>
     /// <returns>The result.</returns>

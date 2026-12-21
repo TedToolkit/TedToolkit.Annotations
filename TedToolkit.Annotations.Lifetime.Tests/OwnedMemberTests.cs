@@ -118,4 +118,42 @@ internal sealed class OwnedMemberTests
         var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
         await Assert.That(diagnostics).IsEmpty();
     }
+
+    /// <summary>
+    /// Verifies <c>[Borrow]</c> fields require no disposal and double-disposing an <c>[Owned]</c> field reports <c>TAL001</c>.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_allow_borrowed_field_and_detect_owned_field_double_dispose()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class BorrowedHolder([Borrow] MemoryStream stream)
+            {
+                [Borrow]
+                private readonly MemoryStream _stream = stream;
+
+                public long Length => _stream.Length;
+            }
+
+            public sealed class DoubleDisposeOwner : IDisposable
+            {
+                [Owned]
+                private readonly MemoryStream _stream = new();
+
+                public void Dispose()
+                {
+                    _stream.Dispose();
+                    _stream.Dispose();
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(1);
+        await Assert.That(diagnostics[0].Id).IsEqualTo("TAL001");
+    }
 }

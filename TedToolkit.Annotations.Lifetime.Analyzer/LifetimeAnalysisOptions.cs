@@ -5,6 +5,7 @@
 // </copyright>
 // -----------------------------------------------------------------------
 
+using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Diagnostics;
 
 namespace TedToolkit.Annotations.Analyzer;
@@ -25,12 +26,21 @@ internal static class LifetimeAnalysisOptions
     internal const string MSBUILD_MODE_KEY = "build_property.TedToolkitLifetimeMode";
 
     /// <summary>
-    /// Gets the configured <see cref="LifetimeAnalysisMode"/>. Defaults to <see cref="LifetimeAnalysisMode.Balanced"/>.
+    /// Gets the configured <see cref="LifetimeAnalysisMode"/> for <paramref name="tree"/>.
+    /// Defaults to <see cref="LifetimeAnalysisMode.Balanced"/>.
     /// </summary>
     /// <param name="optionsProvider">The analyzer config options provider.</param>
+    /// <param name="tree">An optional syntax tree for per-file <c>.editorconfig</c> overrides.</param>
     /// <returns>The effective analysis mode.</returns>
-    internal static LifetimeAnalysisMode GetMode(AnalyzerConfigOptionsProvider optionsProvider)
+    internal static LifetimeAnalysisMode GetMode(AnalyzerConfigOptionsProvider optionsProvider, SyntaxTree? tree = null)
     {
+        if (tree is not null
+            && optionsProvider.GetOptions(tree).TryGetValue(EDITORCONFIG_MODE_KEY, out var treeValue)
+            && TryParseMode(treeValue, out var treeMode))
+        {
+            return treeMode;
+        }
+
         var global = optionsProvider.GlobalOptions;
         if (global.TryGetValue(EDITORCONFIG_MODE_KEY, out var value)
             && TryParseMode(value, out var mode))

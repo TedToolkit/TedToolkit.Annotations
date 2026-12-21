@@ -30,9 +30,26 @@ internal static class LifetimeAnalyzerTestHelper
     /// <param name="mode">The mode.</param>
     /// <param name="additionalReferences">The additionalReferences.</param>
     /// <returns>The result.</returns>
-    internal static async Task<ImmutableArray<Diagnostic>> AnalyzeAsync(
+    internal static Task<ImmutableArray<Diagnostic>> AnalyzeAsync(
         string source,
         string? mode = null,
+        params MetadataReference[] additionalReferences)
+    {
+        return AnalyzeAsync(source, mode, usePerFileConfig: false, additionalReferences);
+    }
+
+    /// <summary>
+    /// Analyzes source code with optional per-file or global mode configuration.
+    /// </summary>
+    /// <param name="source">The source code.</param>
+    /// <param name="mode">The mode.</param>
+    /// <param name="usePerFileConfig">Whether to apply mode via per-tree options instead of global options.</param>
+    /// <param name="additionalReferences">Additional metadata references.</param>
+    /// <returns>The analyzer diagnostics.</returns>
+    internal static async Task<ImmutableArray<Diagnostic>> AnalyzeAsync(
+        string source,
+        string? mode,
+        bool usePerFileConfig,
         params MetadataReference[] additionalReferences)
     {
         var compilation = CSharpCompilation.Create(
@@ -47,7 +64,7 @@ internal static class LifetimeAnalyzerTestHelper
         await Assert.That(compilerDiagnostics).IsEmpty();
 
         return await compilation
-            .WithAnalyzers([new LifetimeAnalyzer(),], CreateAnalyzerOptions(mode))
+            .WithAnalyzers([new LifetimeAnalyzer(),], CreateAnalyzerOptions(mode, usePerFileConfig))
             .GetAnalyzerDiagnosticsAsync().ConfigureAwait(false);
     }
 
@@ -123,12 +140,14 @@ internal static class LifetimeAnalyzerTestHelper
         return updatedText.ToString();
     }
 
-    private static AnalyzerOptions CreateAnalyzerOptions(string? mode)
+    private static AnalyzerOptions CreateAnalyzerOptions(string? mode, bool usePerFileConfig = false)
     {
         var options = mode is null
             ? ImmutableDictionary<string, string>.Empty
             : ImmutableDictionary<string, string>.Empty.Add(LifetimeAnalysisOptions.EDITORCONFIG_MODE_KEY, mode);
-        return new([], new TestAnalyzerConfigOptionsProvider(options));
+        return usePerFileConfig
+            ? new([], new TestAnalyzerConfigOptionsProvider([], options))
+            : new([], new TestAnalyzerConfigOptionsProvider(options, []));
     }
 
     private static ImmutableArray<MetadataReference> GetMetadataReferences()
@@ -146,7 +165,10 @@ internal static class LifetimeAnalyzerTestHelper
     /// Gets or performs TestAnalyzerConfigOptionsProvider.
     /// </summary>
     /// <param name="globalOptions">The globalOptions.</param>
-    private sealed class TestAnalyzerConfigOptionsProvider(ImmutableDictionary<string, string> globalOptions)
+    /// <param name="treeOptions">The treeOptions.</param>
+    private sealed class TestAnalyzerConfigOptionsProvider(
+        ImmutableDictionary<string, string> globalOptions,
+        ImmutableDictionary<string, string> treeOptions)
         : AnalyzerConfigOptionsProvider
     {
         /// <summary>
@@ -161,7 +183,7 @@ internal static class LifetimeAnalyzerTestHelper
         /// <returns>The result.</returns>
         public override AnalyzerConfigOptions GetOptions(SyntaxTree tree)
         {
-            return Empty;
+            return new TestAnalyzerConfigOptions(treeOptions);
         }
 
         /// <summary>

@@ -20,8 +20,6 @@ internal sealed class NllBorrowLiveness
 {
     private readonly Dictionary<IOperation, Dictionary<ISymbol, Location>> _liveAfter = [];
 
-    private readonly Dictionary<int, Dictionary<ISymbol, Location>> _liveOutByBlock = [];
-
     private NllBorrowLiveness()
     {
     }
@@ -93,7 +91,6 @@ internal sealed class NllBorrowLiveness
 
         for (var i = 0; i < blockCount; i++)
         {
-            liveness._liveOutByBlock[i] = liveOut[i];
             var current = new Dictionary<ISymbol, Location>(liveOut[i], SymbolEqualityComparer.Default);
             WalkBlockBackward(graph.Blocks[i], current, liveness._liveAfter, recordSnapshots: true, graph);
         }
@@ -111,24 +108,6 @@ internal sealed class NllBorrowLiveness
     internal bool TryGetLiveUseAfter(IOperation operation, ISymbol symbol, out Location nextUseLocation)
     {
         if (_liveAfter.TryGetValue(operation, out var live) && live.TryGetValue(symbol, out nextUseLocation!))
-        {
-            return true;
-        }
-
-        nextUseLocation = null!;
-        return false;
-    }
-
-    /// <summary>
-    /// Determines whether <paramref name="symbol"/> is live at the exit of <paramref name="blockOrdinal"/>.
-    /// </summary>
-    /// <param name="blockOrdinal">The blockOrdinal.</param>
-    /// <param name="symbol">The symbol.</param>
-    /// <param name="nextUseLocation">The nextUseLocation.</param>
-    /// <returns>The result.</returns>
-    internal bool TryGetLiveUseAfterBlock(int blockOrdinal, ISymbol symbol, out Location nextUseLocation)
-    {
-        if (_liveOutByBlock.TryGetValue(blockOrdinal, out var live) && live.TryGetValue(symbol, out nextUseLocation!))
         {
             return true;
         }

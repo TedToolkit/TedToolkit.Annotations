@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="NugetPackage.props" Sdk="TedToolkit.Build.Sdk" />
+  <Import Project="AlmostAllFrameworks.props" Sdk="TedToolkit.Build.Sdk" />
+  <PropertyGroup>
+    <TargetFrameworks>$(TargetFrameworks);net11.0</TargetFrameworks>
+  </PropertyGroup>
+  <Import Project="CodeAnalysis.props" Sdk="TedToolkit.Build.Sdk" />
+  <PropertyGroup>
+    <Title>Lifetime annotations</Title>
+    <Description>Rust-inspired affine ownership, borrowing, and release lifetime annotations for .NET resources.</Description>
+    <IsAotCompatible Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net8.0'))">true</IsAotCompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="..\TedToolkit.Annotations.Lifetime.Analyzer\bin\$(Configuration)\netstandard2.0\TedToolkit.Annotations.Lifetime.Analyzer.dll" Pack="true" PackagePath="analyzers\dotnet\cs" Visible="false" />
+    <None Include="..\TedToolkit.Annotations.Lifetime.CodeFixes\bin\$(Configuration)\netstandard2.0\TedToolkit.Annotations.Lifetime.CodeFixes.dll" Pack="true" PackagePath="analyzers\dotnet\cs" Visible="false" />
+  </ItemGroup>
+  <Target Name="BuildDomainAnalyzer" BeforeTargets="GenerateNuspec" Condition="'$(NoBuild)' != 'true'">
+    <MSBuild Projects="..\TedToolkit.Annotations.Lifetime.CodeFixes\TedToolkit.Annotations.Lifetime.CodeFixes.csproj" Targets="Build" Properties="Configuration=$(Configuration)" />
+  </Target>
+
+  <ItemGroup>
+    <None Include="../.agents/skills/use-lifetime-annotations/**/*"
+          Pack="true" PackagePath="skills/use-lifetime-annotations/" />
+  </ItemGroup>
+</Project>

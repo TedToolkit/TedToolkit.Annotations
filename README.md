@@ -11,7 +11,7 @@
 | Declare and enforce non-mutation contracts | [`TedToolkit.Annotations.Const`](TedToolkit.Annotations.Const/README.md) |
 | Document API contracts, specifications, and design rationale | [`TedToolkit.Annotations.Documentations`](TedToolkit.Annotations.Documentations/README.md) |
 | Mark workarounds, temporary implementations, and technical debt | [`TedToolkit.Annotations.Maintenance`](TedToolkit.Annotations.Maintenance/README.md) |
-| Document disposable ownership and callback lifetime | [`TedToolkit.Annotations.Ownership`](TedToolkit.Annotations.Ownership/README.md) |
+| Document affine ownership, borrowing, and release lifetimes | [`TedToolkit.Annotations.Lifetime`](TedToolkit.Annotations.Lifetime/README.md) |
 
 ## Quick start
 

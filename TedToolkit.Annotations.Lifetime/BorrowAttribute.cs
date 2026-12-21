@@ -12,40 +12,31 @@ namespace TedToolkit.Annotations.Lifetime;
 /// </summary>
 /// <remarks>
 /// Multiple simultaneous borrows of the same host are permitted. While any borrow remains live under non-lexical
-/// lifetime (NLL) analysis, the host cannot be released, moved, or overwritten. When applied to an instance
-/// member return or property without explicit sources, the borrow defaults to <see cref="Lifetime.This"/>.
+/// lifetime (NLL) analysis, the host cannot be released, moved, or overwritten.
+/// <list type="bullet">
+/// <item><description>On a parameter, marks that the parameter's lifetime flows into the return value, constructed instance, or <c>[Borrow] out</c> parameter.</description></item>
+/// <item><description>On an instance member return, <see langword="out"/> parameter, field, or property without <c>[Borrow]</c> input parameters, defaults to borrowing from <see langword="this"/>.</description></item>
+/// <item><description>On a parameterless <see langword="static"/> member or when <see cref="Static"/> is <see langword="true"/>, marks a process-wide static borrow that never dangles.</description></item>
+/// </list>
 /// </remarks>
 [AttributeUsage(
     AttributeTargets.ReturnValue
     | AttributeTargets.Property
     | AttributeTargets.Field
-    | AttributeTargets.Parameter
-    | AttributeTargets.Constructor,
+    | AttributeTargets.Parameter,
     AllowMultiple = false,
     Inherited = false)]
 public class BorrowAttribute : Attribute
 {
     /// <summary>
-    /// Initializes a new instance of the <see cref="BorrowAttribute"/> class with no explicit source names.
+    /// Gets or sets a value indicating whether the borrowed resource has a process-wide static lifetime
+    /// that never dangles and must not be released.
     /// </summary>
-    public BorrowAttribute()
-    {
-        Sources = Array.Empty<string>();
-    }
+    public bool Static { get; set; }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="BorrowAttribute"/> class bound to the specified host sources.
+    /// Gets or sets a value indicating whether an instance method return or <see langword="out"/> parameter
+    /// also borrows from <see langword="this"/> in addition to any <c>[Borrow]</c> input parameters.
     /// </summary>
-    /// <param name="sources">
-    /// One or more parameter names, <see cref="Lifetime.This"/>, or <see cref="Lifetime.Static"/>.
-    /// </param>
-    public BorrowAttribute(params string[] sources)
-    {
-        Sources = sources ?? Array.Empty<string>();
-    }
-
-    /// <summary>
-    /// Gets the host source identifiers that bound the borrowed value's lifetime.
-    /// </summary>
-    public IReadOnlyList<string> Sources { get; }
+    public bool IncludeThis { get; set; }
 }

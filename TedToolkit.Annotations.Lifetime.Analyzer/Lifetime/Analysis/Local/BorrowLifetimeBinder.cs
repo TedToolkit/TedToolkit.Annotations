@@ -59,18 +59,18 @@ internal static class BorrowLifetimeBinder
                     ownedSpec.ExpectedValue,
                     creation.Constructor))
             {
-                var borrowSpec = new LifetimeContractSemantics.BorrowSpec([arg.Parameter.Name,]);
                 created = CreateBorrowObject(
                     targetSymbol,
                     creationLocation,
                     creation.Constructor,
-                    borrowSpec,
+                    default,
                     creation.Constructor,
                     creation.Arguments,
                     instance: null,
                     state,
                     isConditionalBorrow: true,
-                    isOwnedWrapper: true);
+                    isOwnedWrapper: true,
+                    explicitSourceParameters: [arg.Parameter,]);
                 return true;
             }
         }
@@ -92,6 +92,7 @@ internal static class BorrowLifetimeBinder
     /// <param name="state">The current lifetime object store.</param>
     /// <param name="isConditionalBorrow">Whether this borrow arises from a conditional <c>leaveOpen</c> contract.</param>
     /// <param name="isOwnedWrapper">Whether the created object itself requires disposal.</param>
+    /// <param name="explicitSourceParameters">Optional explicit source parameters (e.g., for conditional <c>leaveOpen</c>).</param>
     /// <returns>The created <see cref="LifetimeObject"/>.</returns>
     internal static LifetimeObject CreateBorrowObject(
         ISymbol targetSymbol,
@@ -103,19 +104,36 @@ internal static class BorrowLifetimeBinder
         IOperation? instance,
         LifetimeObjectStore state,
         bool isConditionalBorrow = false,
-        bool isOwnedWrapper = false)
+        bool isOwnedWrapper = false,
+        in ImmutableArray<IParameterSymbol> explicitSourceParameters = default)
     {
+        var borrowedParams = explicitSourceParameters;
+        if (borrowedParams.IsDefault)
+        {
+            borrowedParams = method is not null
+                ? LifetimeContractSemantics.GetBorrowedInputParameters(method)
+                : ImmutableArray<IParameterSymbol>.Empty;
+        }
+
         var isInstanceMember = annotatedSymbol switch
         {
             IMethodSymbol m => !m.IsStatic && m.MethodKind != MethodKind.Constructor,
             IPropertySymbol p => !p.IsStatic,
             IFieldSymbol f => !f.IsStatic,
+            IParameterSymbol => method is { IsStatic: false, MethodKind: not MethodKind.Constructor, },
             _ => false,
         };
 
-        var sources = LifetimeContractSemantics.ResolveBorrowSources(spec, isInstanceMember);
-        var isStatic = sources.Contains(LifetimeContractSemantics.STATIC_SOURCE, StringComparer.Ordinal);
+        var isStatic = spec.IsStatic
+            || annotatedSymbol is IPropertySymbol { IsStatic: true, }
+            || annotatedSymbol is IFieldSymbol { IsStatic: true, }
+            || annotatedSymbol is IMethodSymbol { IsStatic: true, Parameters.Length: 0, }
+            || (annotatedSymbol is IParameterSymbol { RefKind: RefKind.Out, }
+                && method is { IsStatic: true, }
+                && method.Parameters.All(p => p.RefKind == RefKind.Out));
+
         var isAnnotated = isConditionalBorrow
+            || borrowedParams.Length > 0
             || LifetimeContractSemantics.HasBorrowAttribute(annotatedSymbol)
             || BuiltInContracts.IsBuiltInThisBorrow(annotatedSymbol)
             || BuiltInContracts.IsStaticSentinelMember(annotatedSymbol);
@@ -133,49 +151,48 @@ internal static class BorrowLifetimeBinder
             return borrowObj;
         }
 
-        foreach (var source in sources)
+        if (isInstanceMember && (spec.IncludeThis || borrowedParams.Length == 0) && instance is not null)
         {
-            IOperation? hostOp = null;
-            if (string.Equals(source, LifetimeContractSemantics.THIS_SOURCE, StringComparison.Ordinal))
-            {
-                hostOp = instance;
-            }
-            else if (method is not null)
-            {
-                var param = method.Parameters.FirstOrDefault(p => string.Equals(p.Name, source, StringComparison.Ordinal));
-                if (param is not null)
-                {
-                    hostOp = arguments.FirstOrDefault(a => SymbolEqualityComparer.Default.Equals(a.Parameter, param))?.Value;
-                }
-            }
+            BindHostOperation(instance, borrowObj, borrowLocation, state);
+        }
 
-            if (hostOp is null)
+        foreach (var param in borrowedParams)
+        {
+            var hostOp = arguments.FirstOrDefault(a => SymbolEqualityComparer.Default.Equals(a.Parameter, param))?.Value;
+            if (hostOp is not null)
             {
-                continue;
-            }
-
-            var hostObj = EnsureHostTracked(hostOp, state);
-            if (hostObj is null)
-            {
-                continue;
-            }
-
-            borrowObj.AddBorrowHost(
-                hostObj.Identity,
-                hostObj.Symbol,
-                hostObj.Symbol is ILocalSymbol,
-                borrowLocation);
-            foreach (var transitiveHost in hostObj.BorrowHosts)
-            {
-                borrowObj.AddBorrowHost(
-                    transitiveHost.HostIdentity,
-                    transitiveHost.HostSymbol,
-                    transitiveHost.HostIsLocal,
-                    borrowLocation);
+                BindHostOperation(hostOp, borrowObj, borrowLocation, state);
             }
         }
 
         return borrowObj;
+    }
+
+    private static void BindHostOperation(
+        IOperation hostOp,
+        LifetimeObject borrowObj,
+        Location borrowLocation,
+        LifetimeObjectStore state)
+    {
+        var hostObj = EnsureHostTracked(hostOp, state);
+        if (hostObj is null)
+        {
+            return;
+        }
+
+        borrowObj.AddBorrowHost(
+            hostObj.Identity,
+            hostObj.Symbol,
+            hostObj.Symbol is ILocalSymbol,
+            borrowLocation);
+        foreach (var transitiveHost in hostObj.BorrowHosts)
+        {
+            borrowObj.AddBorrowHost(
+                transitiveHost.HostIdentity,
+                transitiveHost.HostSymbol,
+                transitiveHost.HostIsLocal,
+                borrowLocation);
+        }
     }
 
     /// <summary>

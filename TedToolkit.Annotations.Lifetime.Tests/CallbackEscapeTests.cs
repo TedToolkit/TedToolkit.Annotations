@@ -99,7 +99,7 @@ internal sealed class CallbackEscapeTests
             {
                 private static readonly MemoryStream _shared = new();
 
-                [return: Borrow(Lifetime.Static)]
+                [return: Borrow]
                 public static MemoryStream GetShared() => _shared;
 
                 public event Action? OnTick;

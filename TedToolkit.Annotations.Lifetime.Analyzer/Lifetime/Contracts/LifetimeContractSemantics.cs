@@ -33,16 +33,6 @@ internal static class LifetimeContractSemantics
     internal const string RELEASE_ATTRIBUTE_NAME = "TedToolkit.Annotations.Lifetime.ReleaseAttribute";
 
     /// <summary>
-    /// Gets or performs STATIC_SOURCE.
-    /// </summary>
-    internal const string STATIC_SOURCE = "static";
-
-    /// <summary>
-    /// Gets or performs THIS_SOURCE.
-    /// </summary>
-    internal const string THIS_SOURCE = "this";
-
-    /// <summary>
     /// Represents a parsed <c>[Owned]</c> contract.
     /// </summary>
     /// <param name="hasReturnCondition">The hasReturnCondition.</param>
@@ -97,24 +87,19 @@ internal static class LifetimeContractSemantics
     /// <summary>
     /// Represents a parsed <c>[Borrow]</c> contract.
     /// </summary>
-    /// <param name="sources">The sources.</param>
-    internal readonly struct BorrowSpec(ImmutableArray<string> sources)
+    /// <param name="isStatic">Whether the borrow has a static lifetime.</param>
+    /// <param name="includeThis">Whether an instance member also borrows from <see langword="this"/>.</param>
+    internal readonly struct BorrowSpec(bool isStatic, bool includeThis)
     {
         /// <summary>
-        /// Gets or performs Sources.
+        /// Gets a value indicating whether the borrow has a static lifetime.
         /// </summary>
-        internal ImmutableArray<string> Sources { get; } = sources;
+        internal bool IsStatic { get; } = isStatic;
 
         /// <summary>
-        /// Gets or performs IsStatic.
+        /// Gets a value indicating whether the borrow also binds to <see langword="this"/>.
         /// </summary>
-        internal bool IsStatic
-        {
-            get
-            {
-                return Sources.Contains(STATIC_SOURCE, StringComparer.Ordinal);
-            }
-        }
+        internal bool IncludeThis { get; } = includeThis;
     }
 
     /// <summary>
@@ -192,7 +177,7 @@ internal static class LifetimeContractSemantics
     /// <returns>The result.</returns>
     internal static bool TryGetBorrowSpec(ISymbol symbol, out BorrowSpec spec)
     {
-        var attrs = symbol is IMethodSymbol method && method.MethodKind != MethodKind.Constructor
+        var attrs = symbol is IMethodSymbol method
             ? GetReturnAttributes(method)
             : GetContractAttributes(symbol);
         foreach (var attr in attrs)
@@ -206,13 +191,13 @@ internal static class LifetimeContractSemantics
 
         if (BuiltInContracts.IsStaticSentinelMember(symbol))
         {
-            spec = new([STATIC_SOURCE,]);
+            spec = new(isStatic: true, includeThis: false);
             return true;
         }
 
         if (BuiltInContracts.IsBuiltInThisBorrow(symbol))
         {
-            spec = new([THIS_SOURCE,]);
+            spec = new(isStatic: false, includeThis: true);
             return true;
         }
 
@@ -369,26 +354,15 @@ internal static class LifetimeContractSemantics
     }
 
     /// <summary>
-    /// Gets or performs ResolveBorrowSources.
+    /// Returns all non-delegate, non-<see langword="out"/> parameters of <paramref name="method"/> marked with <c>[Borrow]</c>.
     /// </summary>
-    /// <param name="spec">The spec.</param>
-    /// <param name="isInstanceMember">The isInstanceMember.</param>
-    /// <returns>The result.</returns>
-    internal static ImmutableArray<string> ResolveBorrowSources(
-        in BorrowSpec spec,
-        bool isInstanceMember)
+    /// <param name="method">The method or constructor.</param>
+    /// <returns>The borrowed input parameters.</returns>
+    internal static ImmutableArray<IParameterSymbol> GetBorrowedInputParameters(IMethodSymbol method)
     {
-        if (spec.Sources.Length > 0)
-        {
-            return spec.Sources;
-        }
-
-        if (isInstanceMember)
-        {
-            return [THIS_SOURCE,];
-        }
-
-        return [];
+        return method.Parameters
+            .Where(p => p.RefKind != RefKind.Out && p.Type.TypeKind != TypeKind.Delegate && HasBorrowAttribute(p))
+            .ToImmutableArray();
     }
 
     /// <summary>
@@ -811,32 +785,21 @@ internal static class LifetimeContractSemantics
 
     private static BorrowSpec ParseBorrowAttribute(AttributeData attr)
     {
-        if (attr.ConstructorArguments.Length == 0)
+        var isStatic = false;
+        var includeThis = false;
+        foreach (var named in attr.NamedArguments)
         {
-            return new([]);
-        }
-
-        var arg = attr.ConstructorArguments[0];
-        if (arg.Kind == TypedConstantKind.Array)
-        {
-            var builder = ImmutableArray.CreateBuilder<string>();
-            foreach (var item in arg.Values)
+            if (named.Key == "Static" && named.Value.Value is bool s)
             {
-                if (item.Value is string s)
-                {
-                    builder.Add(s);
-                }
+                isStatic = s;
             }
-
-            return new(builder.ToImmutable());
+            else if (named.Key == "IncludeThis" && named.Value.Value is bool it)
+            {
+                includeThis = it;
+            }
         }
 
-        if (arg.Value is string single)
-        {
-            return new([single,]);
-        }
-
-        return new([]);
+        return new(isStatic, includeThis);
     }
 
     private static bool IsInOverrideChain(IMethodSymbol method, IMethodSymbol candidate)

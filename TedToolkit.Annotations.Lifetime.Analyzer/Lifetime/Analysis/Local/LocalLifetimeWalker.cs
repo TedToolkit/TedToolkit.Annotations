@@ -253,7 +253,7 @@ internal sealed class LocalLifetimeWalker(
         }
 
         CheckMethodArguments(operation, operation.TargetMethod, operation.Arguments);
-        CheckOutputs(operation.TargetMethod, operation.Arguments);
+        CheckOutputs(operation.TargetMethod, operation.Arguments, operation.Instance);
         CheckLocalFunctionRelease(operation);
 
         if (!(operation.TargetMethod.Name is "GetResult" or "Wait"))
@@ -277,7 +277,7 @@ internal sealed class LocalLifetimeWalker(
         }
 
         CheckMethodArguments(operation, operation.Constructor, operation.Arguments);
-        CheckOutputs(operation.Constructor, operation.Arguments);
+        CheckOutputs(operation.Constructor, operation.Arguments, instance: null);
     }
 
     /// <summary>
@@ -707,7 +707,7 @@ internal sealed class LocalLifetimeWalker(
         State.Set(symbol, swapped);
     }
 
-    private void CheckOutputs(IMethodSymbol targetMethod, in ImmutableArray<IArgumentOperation> arguments)
+    private void CheckOutputs(IMethodSymbol targetMethod, in ImmutableArray<IArgumentOperation> arguments, IOperation? instance)
     {
         foreach (var argument in arguments)
         {
@@ -731,7 +731,7 @@ internal sealed class LocalLifetimeWalker(
                     borrowSpec,
                     targetMethod,
                     arguments,
-                    instance: null,
+                    instance,
                     State);
                 State.Set(targetSymbol, borrow);
                 continue;
@@ -807,8 +807,8 @@ internal sealed class LocalLifetimeWalker(
                     return true;
                 }
 
-                // Check constructor [Borrow(nameof(param))]
-                if (LifetimeContractSemantics.TryGetBorrowSpec(creation.Constructor, out var ctorBorrow))
+                // Check constructor [Borrow] parameters
+                if (LifetimeContractSemantics.GetBorrowedInputParameters(creation.Constructor).Length > 0)
                 {
                     var isDisposableWrapper = contract.IsDisposable(creation.Type!)
                         && !BuiltInContracts.IsExemptDisposableType(creation.Type);
@@ -816,7 +816,7 @@ internal sealed class LocalLifetimeWalker(
                         targetSymbol,
                         creationLocation,
                         creation.Constructor,
-                        ctorBorrow,
+                        default,
                         creation.Constructor,
                         creation.Arguments,
                         instance: null,
@@ -848,8 +848,24 @@ internal sealed class LocalLifetimeWalker(
                     return true;
                 }
 
+                var borrowedInputs = LifetimeContractSemantics.GetBorrowedInputParameters(invocation.TargetMethod);
                 if (LifetimeContractSemantics.IsReturnOwned(invocation.TargetMethod, contract))
                 {
+                    if (borrowedInputs.Length > 0)
+                    {
+                        created = BorrowLifetimeBinder.CreateBorrowObject(
+                            targetSymbol,
+                            creationLocation,
+                            invocation.TargetMethod,
+                            default,
+                            invocation.TargetMethod,
+                            invocation.Arguments,
+                            invocation.Instance,
+                            State,
+                            isOwnedWrapper: true);
+                        return true;
+                    }
+
                     var isAnnotated = LifetimeContractSemantics.HasOwnedAttribute(invocation.TargetMethod)
                         || BuiltInContracts.IsBuiltInRentMethod(invocation.TargetMethod);
                     created = State.Create(
@@ -859,6 +875,20 @@ internal sealed class LocalLifetimeWalker(
                         isBorrowed: false,
                         isStaticBorrow: false,
                         isFromAnnotatedOrBuiltIn: isAnnotated);
+                    return true;
+                }
+
+                if (borrowedInputs.Length > 0 && !invocation.TargetMethod.ReturnsVoid)
+                {
+                    created = BorrowLifetimeBinder.CreateBorrowObject(
+                        targetSymbol,
+                        creationLocation,
+                        invocation.TargetMethod,
+                        default,
+                        invocation.TargetMethod,
+                        invocation.Arguments,
+                        invocation.Instance,
+                        State);
                     return true;
                 }
 
@@ -885,7 +915,7 @@ internal sealed class LocalLifetimeWalker(
                         targetSymbol,
                         creationLocation,
                         propRef.Property,
-                        new LifetimeContractSemantics.BorrowSpec([]),
+                        default,
                         propRef.Property.GetMethod,
                         [],
                         propRef.Instance,

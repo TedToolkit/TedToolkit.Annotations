@@ -35,7 +35,7 @@ internal static class LifetimeContractValidator
             .Where(LifetimeContractSemantics.IsLifetimeAttribute)
             .ToList();
 
-        if (directAttributes.Count == 0 && symbol is not IMethodSymbol { MethodKind: MethodKind.Constructor, })
+        if (directAttributes.Count == 0)
         {
             return;
         }
@@ -79,12 +79,7 @@ internal static class LifetimeContractValidator
         List<AttributeData> directAttributes,
         Action<Diagnostic> reportDiagnostic)
     {
-        // Constructor [Borrow] is on the method itself, not return type.
-        var attrs = method.MethodKind == MethodKind.Constructor
-            ? method.GetAttributes().Where(LifetimeContractSemantics.IsLifetimeAttribute).ToList()
-            : directAttributes;
-
-        foreach (var attr in attrs)
+        foreach (var attr in directAttributes)
         {
             if (LifetimeContractSemantics.IsOwnedAttribute(attr))
             {
@@ -103,25 +98,21 @@ internal static class LifetimeContractValidator
                     continue;
                 }
 
-                if (method.MethodKind == MethodKind.Constructor && spec.Sources.Length == 0)
-                {
-                    reportDiagnostic(Diagnostic.Create(
-                        LifetimeDiagnostics.InvalidLifetimeContract,
-                        GetLocation(attr, method),
-                        method.Name));
-                    continue;
-                }
+                var borrowedInputs = LifetimeContractSemantics.GetBorrowedInputParameters(method);
+                var invalidStaticThis = spec.IsStatic && spec.IncludeThis;
+                var invalidIncludeThisOnStatic = spec.IncludeThis && method.IsStatic;
+                var invalidStaticWithBorrowedParams = spec.IsStatic && borrowedInputs.Length > 0;
+                var invalidVoidReturn = method.ReturnsVoid;
+                var missingSourceOnStaticWithParams = method.IsStatic
+                    && !spec.IsStatic
+                    && borrowedInputs.Length == 0
+                    && method.Parameters.Length > 0;
 
-                if (method.IsStatic && spec.Sources.Length == 0)
-                {
-                    reportDiagnostic(Diagnostic.Create(
-                        LifetimeDiagnostics.InvalidLifetimeContract,
-                        GetLocation(attr, method),
-                        method.Name));
-                    continue;
-                }
-
-                if (!ValidateBorrowSources(spec, method, !method.IsStatic && method.MethodKind != MethodKind.Constructor))
+                if (invalidStaticThis
+                    || invalidIncludeThisOnStatic
+                    || invalidStaticWithBorrowedParams
+                    || invalidVoidReturn
+                    || missingSourceOnStaticWithParams)
                 {
                     reportDiagnostic(Diagnostic.Create(
                         LifetimeDiagnostics.InvalidLifetimeContract,
@@ -172,14 +163,56 @@ internal static class LifetimeContractValidator
             }
             else if (LifetimeContractSemantics.IsBorrowAttribute(attr))
             {
-                if (method is not null
-                    && LifetimeContractSemantics.TryGetBorrowSpec(parameter, out var spec)
-                    && !ValidateBorrowSources(spec, method, !method.IsStatic))
+                if (!LifetimeContractSemantics.TryGetBorrowSpec(parameter, out var spec))
+                {
+                    continue;
+                }
+
+                if (spec.IsStatic && spec.IncludeThis)
                 {
                     reportDiagnostic(Diagnostic.Create(
                         LifetimeDiagnostics.InvalidLifetimeContract,
                         GetLocation(attr, parameter),
                         parameter.Name));
+                    continue;
+                }
+
+                if (parameter.RefKind == RefKind.Out)
+                {
+                    var borrowedInputs = method is not null
+                        ? LifetimeContractSemantics.GetBorrowedInputParameters(method)
+                        : System.Collections.Immutable.ImmutableArray<IParameterSymbol>.Empty;
+                    var invalidOut = (spec.IncludeThis && method?.IsStatic != false)
+                        || (spec.IsStatic && borrowedInputs.Length > 0)
+                        || (method is { IsStatic: true, }
+                            && !spec.IsStatic
+                            && borrowedInputs.Length == 0
+                            && method.Parameters.Any(p => p.RefKind != RefKind.Out));
+                    if (invalidOut)
+                    {
+                        reportDiagnostic(Diagnostic.Create(
+                            LifetimeDiagnostics.InvalidLifetimeContract,
+                            GetLocation(attr, parameter),
+                            parameter.Name));
+                    }
+                }
+                else
+                {
+                    var hasBorrowedOut = method?.Parameters.Any(p =>
+                        p.RefKind == RefKind.Out && LifetimeContractSemantics.HasBorrowAttribute(p)) ?? false;
+                    var invalidInput = spec.IncludeThis
+                        || (parameter.Type.TypeKind != TypeKind.Delegate
+                            && method is not null
+                            && method.MethodKind != MethodKind.Constructor
+                            && method.ReturnsVoid
+                            && !hasBorrowedOut);
+                    if (invalidInput)
+                    {
+                        reportDiagnostic(Diagnostic.Create(
+                            LifetimeDiagnostics.InvalidLifetimeContract,
+                            GetLocation(attr, parameter),
+                            parameter.Name));
+                    }
                 }
             }
         }
@@ -194,24 +227,13 @@ internal static class LifetimeContractValidator
         {
             if (LifetimeContractSemantics.IsBorrowAttribute(attr))
             {
-                if (LifetimeContractSemantics.TryGetBorrowSpec(property, out var spec))
+                if (LifetimeContractSemantics.TryGetBorrowSpec(property, out var spec)
+                    && ((spec.IsStatic && spec.IncludeThis) || (spec.IncludeThis && property.IsStatic)))
                 {
-                    if (property.IsStatic && spec.Sources.Length == 0)
-                    {
-                        reportDiagnostic(Diagnostic.Create(
-                            LifetimeDiagnostics.InvalidLifetimeContract,
-                            GetLocation(attr, property),
-                            property.Name));
-                    }
-                    else if (spec.Sources.Any(s =>
-                        !string.Equals(s, LifetimeContractSemantics.STATIC_SOURCE, StringComparison.Ordinal)
-                        && (!string.Equals(s, LifetimeContractSemantics.THIS_SOURCE, StringComparison.Ordinal) || property.IsStatic)))
-                    {
-                        reportDiagnostic(Diagnostic.Create(
-                            LifetimeDiagnostics.InvalidLifetimeContract,
-                            GetLocation(attr, property),
-                            property.Name));
-                    }
+                    reportDiagnostic(Diagnostic.Create(
+                        LifetimeDiagnostics.InvalidLifetimeContract,
+                        GetLocation(attr, property),
+                        property.Name));
                 }
             }
             else if (LifetimeContractSemantics.IsOwnedAttribute(attr) && attr.ConstructorArguments.Length > 0)
@@ -241,9 +263,7 @@ internal static class LifetimeContractValidator
             else if (LifetimeContractSemantics.IsBorrowAttribute(attr)
                 && LifetimeContractSemantics.TryGetBorrowSpec(field, out var spec))
             {
-                if (spec.Sources.Any(s =>
-                    !string.Equals(s, LifetimeContractSemantics.STATIC_SOURCE, StringComparison.Ordinal)
-                    && (!string.Equals(s, LifetimeContractSemantics.THIS_SOURCE, StringComparison.Ordinal) || field.IsStatic)))
+                if ((spec.IsStatic && spec.IncludeThis) || (spec.IncludeThis && field.IsStatic))
                 {
                     reportDiagnostic(Diagnostic.Create(
                         LifetimeDiagnostics.InvalidLifetimeContract,
@@ -252,37 +272,6 @@ internal static class LifetimeContractValidator
                 }
             }
         }
-    }
-
-    private static bool ValidateBorrowSources(
-        in LifetimeContractSemantics.BorrowSpec spec,
-        IMethodSymbol method,
-        bool allowThis)
-    {
-        foreach (var source in spec.Sources)
-        {
-            if (string.Equals(source, LifetimeContractSemantics.STATIC_SOURCE, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            if (string.Equals(source, LifetimeContractSemantics.THIS_SOURCE, StringComparison.Ordinal))
-            {
-                if (!allowThis)
-                {
-                    return false;
-                }
-
-                continue;
-            }
-
-            if (!method.Parameters.Any(p => string.Equals(p.Name, source, StringComparison.Ordinal)))
-            {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     private static void CheckInheritanceConflicts(

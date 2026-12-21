@@ -32,8 +32,8 @@ internal sealed class ContractValidationTests
 
                 public void Return([Release] Buffer buffer) { }
 
-                [return: Borrow(nameof(buffer))]
-                public View Slice(Buffer buffer) => new();
+                [return: Borrow]
+                public View Slice([Borrow] Buffer buffer) => new();
             }
             """;
 
@@ -55,14 +55,16 @@ internal sealed class ContractValidationTests
             public sealed class BadContracts
             {
                 [return: Owned]
-                [return: Borrow(Lifetime.Static)]
+                [return: Borrow(Static = true)]
                 public IDisposable? Conflict() => null;
 
                 [return: Borrow]
-                public static string StaticBorrowWithoutSource() => string.Empty;
+                public static string StaticBorrowMissingParamSource(string a) => a;
 
-                [return: Borrow("missing")]
-                public string UnknownBorrowSource(string a) => a;
+                [return: Borrow(Static = true, IncludeThis = true)]
+                public string Contradictory() => string.Empty;
+
+                public void UnusedBorrowParam([Borrow] string a) { }
 
                 public void BadCondition([Owned(true)] string notOut) { }
             }
@@ -70,7 +72,7 @@ internal sealed class ContractValidationTests
 
         var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
         var tal014 = diagnostics.Where(d => d.Id == "TAL014").ToList();
-        await Assert.That(tal014.Count).IsEqualTo(4);
+        await Assert.That(tal014.Count).IsEqualTo(5);
     }
 
     /// <summary>
@@ -86,12 +88,12 @@ internal sealed class ContractValidationTests
 
             public interface IStore
             {
-                void Accept([Owned] IDisposable item);
+                IDisposable Accept([Owned] IDisposable item);
             }
 
             public sealed class BadStore : IStore
             {
-                public void Accept([Borrow] IDisposable item) { }
+                public IDisposable Accept([Borrow] IDisposable item) => item;
             }
             """;
 
@@ -100,11 +102,11 @@ internal sealed class ContractValidationTests
     }
 
     /// <summary>
-    /// Verifies <c>TAL014</c> for invalid constructor borrows, static <c>this</c>, and conditional <c>[Owned]</c>.
+    /// Verifies <c>TAL014</c> for invalid <c>[Borrow]</c> flags and conditional <c>[Owned]</c> errors.
     /// </summary>
     /// <returns>A task representing the asynchronous test.</returns>
     [Test]
-    public async Task Should_report_TAL014_for_constructor_static_this_and_condition_errors()
+    public async Task Should_report_TAL014_for_borrow_flag_and_condition_errors()
     {
         const string source = """
             using System.IO;
@@ -112,11 +114,11 @@ internal sealed class ContractValidationTests
 
             public sealed class BadMore
             {
-                [Borrow]
-                public BadMore(Stream s) { }
+                [return: Borrow(IncludeThis = true)]
+                public static Stream StaticIncludeThis(Stream s) => s;
 
-                [return: Borrow(Lifetime.This)]
-                public static Stream StaticThis(Stream s) => s;
+                [return: Borrow(Static = true)]
+                public static Stream StaticWithBorrowParam([Borrow] Stream s) => s;
 
                 public void MissingCond([Owned("missing", false)] Stream s) { }
 

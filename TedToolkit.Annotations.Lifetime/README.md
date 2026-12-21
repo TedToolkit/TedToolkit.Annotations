@@ -47,7 +47,7 @@ void Example(Cache cache)
 }
 ```
 
-### 2. NLL Borrowing, Transitive & Multi-Source Borrows, and `Lifetime.Static` (`[Borrow]`)
+### 2. NLL Borrowing, Transitive & Multi-Source Borrows, and Static Lifetime (`[Borrow]`)
 
 `[Borrow]` works on both disposable and non-disposable types and permits multiple simultaneous borrows. Under NLL, a borrow ends at its last reachable use:
 
@@ -61,7 +61,7 @@ public sealed class RaiiGuard<T> : IDisposable where T : IDisposable
 
     internal RaiiGuard([Owned] T value) => _value = value;
 
-    // Defaults to Lifetime.This on instance members.
+    // Instance members without [Borrow] parameters default to borrowing `this`.
     [Borrow]
     public T Value => _value;
 
@@ -78,29 +78,32 @@ void NllExample(RaiiGuard<MemoryStream> guard)
 }
 ```
 
-Bind non-disposable views, transitive borrows, constructor wrappers, multi-source borrows, or static shared resources:
+Bind non-disposable views, transitive borrows, primary-constructor wrappers, owned-wrapper factories, multi-source borrows, or static shared resources cleanly by annotating parameters directly (no `nameof` strings):
 
 ```csharp
 public sealed class ReadOnlyView { }
 
-public sealed class DisposableReader : IDisposable
+public sealed class DisposableReader([Borrow] Stream stream) : IDisposable
 {
-    [Borrow(nameof(stream))]
-    public DisposableReader(Stream stream) { }
-
     public void Dispose() { }
 }
 
 public static class Views
 {
-    [return: Borrow(nameof(buffer))]
-    public static ReadOnlyView Slice(byte[] buffer) => new();
+    [return: Borrow]
+    public static ReadOnlyView Slice([Borrow] byte[] buffer) => new();
 
-    [return: Borrow(nameof(a), nameof(b))]
-    public static MemoryStream Pick(MemoryStream a, MemoryStream b) => a;
+    [return: Borrow]
+    public static MemoryStream Pick([Borrow] MemoryStream a, [Borrow] MemoryStream b) => a;
 
-    [return: Borrow(Lifetime.Static)]
+    // Returns an owned DisposableReader (caller must dispose) that borrows `stream`.
+    public static DisposableReader CreateReader([Borrow] Stream stream) => new(stream);
+
+    [return: Borrow]
     public static Stream NullStream() => Stream.Null;
+
+    [return: Borrow(Static = true)]
+    public static Stream GetCached(string key) => Stream.Null;
 }
 ```
 
@@ -174,7 +177,7 @@ Ordinary / `[Borrow]` delegate parameters are scoped and may safely capture loca
 ```csharp
 public sealed class Runner
 {
-    public void RunScoped([Borrow] Action action) => action();
+    public void RunScoped(Action action) => action();
     public void Subscribe([Owned] Action action) { }
 }
 ```

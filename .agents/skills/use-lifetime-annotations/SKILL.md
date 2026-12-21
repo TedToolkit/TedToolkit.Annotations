@@ -17,9 +17,9 @@ Express resource ownership, non-owning borrows, and release hooks with three min
   - `[Owned(nameof(leaveOpen), false)]` transfers ownership only when `leaveOpen == false`; otherwise the wrapper borrows the resource.
   - `[return: Owned(ReleasedBy = nameof(Return))]` marks non-disposable rented resources.
 - **`[Borrow]`**: Declares a non-owning borrow bound to a host lifetime (supports non-disposable views).
-  - `[Borrow]` on an instance member defaults to `Lifetime.This`.
-  - `[Borrow(nameof(buffer))]` binds to a specific parameter (multiple sources allowed).
-  - `[Borrow(Lifetime.Static)]` marks process-wide or externally managed resources that never dangle.
+  - `[Borrow]` on an instance member without `[Borrow]` parameters defaults to borrowing `this`.
+  - `[Borrow]` on a parameter binds the return value, constructed instance, or `[Borrow] out` parameter to that parameter's lifetime (multiple `[Borrow]` parameters allowed; set `IncludeThis = true` on the return/`out` attribute to also borrow `this`).
+  - `[Borrow]` on a parameterless `static` member or `[Borrow(Static = true)]` marks process-wide or externally managed resources that never dangle.
 - **`[Release]`**: Marks `virtual`/`abstract` disposal template hooks (`Exit()`/`ExitAsync()`), non-disposable instance release methods, or terminal return sinks (`Return([Release] byte[] array)`).
 
 ## Configuration

@@ -144,13 +144,18 @@ internal sealed class BorrowLifetimeNllTests
             {
                 private static readonly MemoryStream _shared = new();
 
-                [return: Borrow(Lifetime.Static)]
+                [return: Borrow]
                 public static MemoryStream GetShared() => _shared;
+
+                [return: Borrow(Static = true)]
+                public static MemoryStream GetCached(string key) => _shared;
             }
 
             public sealed class C
             {
                 public MemoryStream ReturnStatic() => Provider.GetShared();
+
+                public MemoryStream ReturnCached() => Provider.GetCached("k");
 
                 public void BadDispose()
                 {
@@ -181,14 +186,14 @@ internal sealed class BorrowLifetimeNllTests
 
             public static class Views
             {
-                [return: Borrow(nameof(stream))]
-                public static View FromStream(Stream stream) => new();
+                [return: Borrow]
+                public static View FromStream([Borrow] Stream stream) => new();
 
-                [return: Borrow(nameof(view))]
-                public static View Derive(View view) => view;
+                [return: Borrow]
+                public static View Derive([Borrow] View view) => view;
 
-                [return: Borrow(nameof(buffer))]
-                public static View Slice(Buffer buffer) => new();
+                [return: Borrow]
+                public static View Slice([Borrow] Buffer buffer) => new();
             }
 
             public sealed class C
@@ -237,11 +242,8 @@ internal sealed class BorrowLifetimeNllTests
             using System.IO;
             using TedToolkit.Annotations.Lifetime;
 
-            public sealed class DisposableReader : IDisposable
+            public sealed class DisposableReader([Borrow] Stream stream) : IDisposable
             {
-                [Borrow(nameof(stream))]
-                public DisposableReader(Stream stream) { }
-
                 public void Read() { }
                 public void Dispose() { }
             }
@@ -255,8 +257,8 @@ internal sealed class BorrowLifetimeNllTests
 
             public static class Picker
             {
-                [return: Borrow(nameof(a), nameof(b))]
-                public static MemoryStream Pick(MemoryStream a, MemoryStream b) => a;
+                [return: Borrow]
+                public static MemoryStream Pick([Borrow] MemoryStream a, [Borrow] MemoryStream b) => a;
             }
 
             public sealed class C
@@ -347,5 +349,98 @@ internal sealed class BorrowLifetimeNllTests
         var tal009 = diagnostics.Where(d => d.Id == "TAL009").ToList();
         await Assert.That(tal009.Count).IsEqualTo(2);
         await Assert.That(diagnostics.Any(d => d.Id == "TAL006")).IsTrue();
+    }
+
+    /// <summary>
+    /// Verifies owned wrapper factories, <c>IncludeThis = true</c>, and <c>[Borrow] out</c> parameter binding.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_support_owned_wrapper_factory_include_this_and_out_borrows()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class DisposableReader([Borrow] Stream stream) : IDisposable
+            {
+                public void Read() { }
+                public void Dispose() { }
+            }
+
+            public sealed class PairHost : IDisposable
+            {
+                [Owned] private readonly MemoryStream _first = new();
+
+                [return: Borrow(IncludeThis = true)]
+                public MemoryStream BorrowWith([Borrow] MemoryStream other) => _first;
+
+                public bool TryPeek([Borrow] out MemoryStream value)
+                {
+                    value = _first;
+                    return true;
+                }
+
+                public void Dispose() => _first.Dispose();
+            }
+
+            public static class Factory
+            {
+                public static DisposableReader CreateReader([Borrow] Stream stream) => new(stream);
+
+                public static bool TryPick([Borrow] MemoryStream a, [Borrow] out MemoryStream picked)
+                {
+                    picked = a;
+                    return true;
+                }
+            }
+
+            public sealed class C
+            {
+                public void WrapperFactoryLeakAndHostDispose()
+                {
+                    var ms = new MemoryStream();
+                    var reader = Factory.CreateReader(ms);
+                    ms.Dispose();
+                    reader.Read();
+                }
+
+                public void IncludeThisDisposeSelf()
+                {
+                    var h = new PairHost();
+                    using var other = new MemoryStream();
+                    var b = h.BorrowWith(other);
+                    h.Dispose();
+                    _ = b.Length;
+                }
+
+                public void IncludeThisDisposeParam()
+                {
+                    using var h = new PairHost();
+                    var other = new MemoryStream();
+                    var b = h.BorrowWith(other);
+                    other.Dispose();
+                    _ = b.Length;
+                }
+
+                public void OutBorrowFromThisAndParam()
+                {
+                    var h = new PairHost();
+                    _ = h.TryPeek(out var fromThis);
+                    h.Dispose();
+                    _ = fromThis.Length;
+
+                    var ms = new MemoryStream();
+                    _ = Factory.TryPick(ms, out var fromParam);
+                    ms.Dispose();
+                    _ = fromParam.Length;
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL009")).IsEqualTo(5);
     }
 }

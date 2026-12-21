@@ -418,4 +418,117 @@ internal sealed class AffineOwnershipTests
         await Assert.That(diagnostics.Count(d => d.Id == "TAL002")).IsEqualTo(1);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL003")).IsEqualTo(1);
     }
+
+    /// <summary>
+    /// Verifies the full affine state-transition matrix, <c>using (s)</c>, <c>Try*</c> leaks,
+    /// <c>StreamReader(stream)</c> short overloads, and no duplicate diagnostics on conditional parameters.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_enforce_affine_matrix_using_statement_try_leak_and_streamreader_overloads()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class Factory
+            {
+                public bool TryCreate([Owned(true)] out MemoryStream? stream)
+                {
+                    stream = new MemoryStream();
+                    return true;
+                }
+            }
+
+            public sealed class Wrapper : IDisposable
+            {
+                public Wrapper([Owned(nameof(leaveOpen), false)] Stream stream, bool leaveOpen = false) { }
+                public void Dispose() { }
+            }
+
+            public sealed class Sink
+            {
+                public void Take([Owned] MemoryStream s) => s.Dispose();
+            }
+
+            public sealed class C
+            {
+                public void DoubleMove(Sink sink)
+                {
+                    var s = new MemoryStream();
+                    sink.Take(s);
+                    sink.Take(s);
+                }
+
+                public void DisposeAfterMove(Sink sink)
+                {
+                    var s = new MemoryStream();
+                    sink.Take(s);
+                    s.Dispose();
+                }
+
+                public void MoveAfterDispose(Sink sink)
+                {
+                    var s = new MemoryStream();
+                    s.Dispose();
+                    sink.Take(s);
+                }
+
+                public void ConditionalMoveAfterDisposeNoDuplicate()
+                {
+                    var s = new MemoryStream();
+                    s.Dispose();
+                    using var w = new Wrapper(s, leaveOpen: false);
+                }
+
+                public void UsingStatementMoveAndPostScopeUse(Sink sink)
+                {
+                    var s1 = new MemoryStream();
+                    using (s1)
+                    {
+                        sink.Take(s1);
+                    }
+
+                    var s2 = new MemoryStream();
+                    using (s2)
+                    {
+                    }
+
+                    s2.WriteByte(1);
+                }
+
+                public void TryLeakAndFalseBranchClean(Factory f)
+                {
+                    if (f.TryCreate(out var s1))
+                    {
+                        _ = s1!.Length;
+                    }
+
+                    if (!f.TryCreate(out var s2))
+                    {
+                        return;
+                    }
+
+                    s2!.Dispose();
+                }
+
+                public void StreamReaderShortOverload()
+                {
+                    var msOk = new MemoryStream();
+                    using var srOk = new StreamReader(msOk);
+
+                    using var msBad = new MemoryStream();
+                    using var srBad = new StreamReader(msBad);
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(8);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL002")).IsEqualTo(3);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL003")).IsEqualTo(2);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL011")).IsEqualTo(2);
+    }
 }

@@ -88,7 +88,7 @@ internal static class LocalLifetimeAnalysis
         DisposableContract contract,
         LifetimeAnalysisMode mode,
         Action<Diagnostic> reportDiagnostic,
-        HashSet<ILocalSymbol> usingLocals,
+        HashSet<ISymbol> usingLocals,
         IReadOnlyDictionary<IMethodSymbol, HashSet<ILocalSymbol>> localFunctionReleases,
         CancellationToken cancellationToken)
     {
@@ -182,7 +182,7 @@ internal static class LocalLifetimeAnalysis
         DisposableContract contract,
         LifetimeAnalysisMode mode,
         Action<Diagnostic> reportDiagnostic,
-        HashSet<ILocalSymbol> usingLocals,
+        HashSet<ISymbol> usingLocals,
         IReadOnlyDictionary<IMethodSymbol, HashSet<ILocalSymbol>> localFunctionReleases,
         IMethodSymbol? owningMethod,
         HashSet<ISymbol> guaranteedReleaseSymbols,
@@ -321,7 +321,7 @@ internal static class LocalLifetimeAnalysis
     }
 
     private static LifetimeObjectStore CreateInitialState(
-        HashSet<ILocalSymbol> usingLocals,
+        HashSet<ISymbol> usingLocals,
         IMethodSymbol? owningMethod,
         HashSet<ISymbol> guaranteedReleaseSymbols,
         DisposableContract contract)
@@ -360,7 +360,7 @@ internal static class LocalLifetimeAnalysis
                 var obj = store.Create(
                     parameter,
                     location,
-                    isUsing: false,
+                    isUsing: usingLocals.Contains(parameter),
                     isBorrowed: false,
                     isStaticBorrow: false,
                     isFromAnnotatedOrBuiltIn: true);
@@ -375,7 +375,7 @@ internal static class LocalLifetimeAnalysis
                 var obj = store.Create(
                     parameter,
                     location,
-                    isUsing: false,
+                    isUsing: usingLocals.Contains(parameter),
                     isBorrowed: !isStatic,
                     isStaticBorrow: isStatic,
                     isFromAnnotatedOrBuiltIn: LifetimeContractSemantics.HasBorrowAttribute(parameter));
@@ -386,7 +386,7 @@ internal static class LocalLifetimeAnalysis
         return store;
     }
 
-    private static HashSet<ILocalSymbol> CollectUsingLocals(IOperation root)
+    private static HashSet<ISymbol> CollectUsingLocals(IOperation root)
     {
         var collector = new UsingLocalCollector();
         collector.Visit(root);
@@ -437,7 +437,7 @@ internal static class LocalLifetimeAnalysis
         /// <summary>
         /// Gets or performs Locals.
         /// </summary>
-        internal HashSet<ILocalSymbol> Locals { get; } = new(SymbolEqualityComparer.Default);
+        internal HashSet<ISymbol> Locals { get; } = new(SymbolEqualityComparer.Default);
 
         /// <summary>
         /// Gets or performs VisitUsing.
@@ -489,6 +489,10 @@ internal static class LocalLifetimeAnalysis
 
                 case ILocalReferenceOperation localRef:
                     Locals.Add(localRef.Local);
+                    break;
+
+                case IParameterReferenceOperation paramRef:
+                    Locals.Add(paramRef.Parameter);
                     break;
             }
         }

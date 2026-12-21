@@ -116,26 +116,24 @@ internal static class BuiltInContracts
     /// <returns>The result.</returns>
     internal static bool TryGetLeaveOpenStreamCondition(
         IParameterSymbol parameter,
-        out string conditionParameterName,
+        out string? conditionParameterName,
         out bool expectedValue)
     {
         if (parameter.ContainingSymbol is IMethodSymbol { MethodKind: MethodKind.Constructor, } ctor
             && ctor.ContainingType is { } owner
             && _leaveOpenWrapperTypes.Contains(GetMetadataFullName(owner.OriginalDefinition))
-            && parameter.Ordinal == 0)
+            && parameter.Ordinal == 0
+            && parameter.Type.SpecialType != SpecialType.System_String)
         {
             var leaveOpenParam = ctor.Parameters.FirstOrDefault(p =>
                 p.Type.SpecialType == SpecialType.System_Boolean
                 && string.Equals(p.Name, "leaveOpen", StringComparison.Ordinal));
-            if (leaveOpenParam is not null)
-            {
-                conditionParameterName = leaveOpenParam.Name;
-                expectedValue = false;
-                return true;
-            }
+            conditionParameterName = leaveOpenParam?.Name;
+            expectedValue = false;
+            return true;
         }
 
-        conditionParameterName = "";
+        conditionParameterName = null;
         expectedValue = false;
         return false;
     }

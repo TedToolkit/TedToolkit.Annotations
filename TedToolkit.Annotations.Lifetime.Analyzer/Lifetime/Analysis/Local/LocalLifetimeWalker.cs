@@ -206,18 +206,82 @@ internal sealed class LocalLifetimeWalker(
             && (targetParam.RefKind == RefKind.Out
                 || (targetParam.RefKind == RefKind.Ref && LifetimeContractSemantics.IsTransferredInput(targetParam))))
         {
-            if (State.TryResolveLifetimeObject(operation.Value, out var outVal)
-                && ShouldReportFor(outVal, isAnnotatedBoundary: true))
+            var isBorrowOut = targetParam.RefKind == RefKind.Out && LifetimeContractSemantics.HasBorrowAttribute(targetParam);
+            if (State.TryResolveLifetimeObject(operation.Value, out var outVal))
             {
-                BorrowLifetimeBinder.CheckHostBorrowsBeforeMutation(
-                    outVal,
-                    operation,
-                    operation.Value.Syntax.GetLocation(),
-                    State,
-                    liveness,
-                    _diagnostics);
-                var moveResult = outVal.Move();
-                _diagnostics.ReportMove(moveResult, operation.Value.Syntax.GetLocation(), outVal.Symbol.Name, outVal.CreationLocation);
+                if (!outVal.IsStaticBorrow
+                    && outVal.BorrowHosts.FirstOrDefault(h => h.HostIsLocal) is { HostSymbol: not null, } localHost)
+                {
+                    _diagnostics.ReportBorrowViolation(
+                        operation.Value.Syntax.GetLocation(),
+                        outVal.Symbol.Name,
+                        localHost.HostSymbol.Name,
+                        localHost.BorrowLocation);
+                    if (!outVal.IsBorrowed)
+                    {
+                        outVal.Move();
+                    }
+
+                    return;
+                }
+
+                if (isBorrowOut)
+                {
+                    if (!outVal.IsBorrowed && !outVal.IsStaticBorrow && outVal.Symbol is ILocalSymbol)
+                    {
+                        _diagnostics.ReportBorrowViolation(
+                            operation.Value.Syntax.GetLocation(),
+                            outVal.Symbol.Name,
+                            outVal.Symbol.Name,
+                            operation.Value.Syntax.GetLocation());
+                    }
+
+                    return;
+                }
+
+                if (ShouldReportFor(outVal, isAnnotatedBoundary: true))
+                {
+                    BorrowLifetimeBinder.CheckHostBorrowsBeforeMutation(
+                        outVal,
+                        operation,
+                        operation.Value.Syntax.GetLocation(),
+                        State,
+                        liveness,
+                        _diagnostics);
+                    var moveResult = outVal.Move();
+                    _diagnostics.ReportMove(
+                        moveResult,
+                        operation.Value.Syntax.GetLocation(),
+                        outVal.Symbol.Name,
+                        outVal.CreationLocation);
+                }
+            }
+            else if (TryCreateFromExpression(
+                targetParam,
+                operation.Value,
+                operation.Value.Syntax.GetLocation(),
+                isUsing: false,
+                out var tempOut))
+            {
+                if (!tempOut.IsStaticBorrow
+                    && tempOut.BorrowHosts.FirstOrDefault(h => h.HostIsLocal) is { HostSymbol: not null, } localHost)
+                {
+                    _diagnostics.ReportBorrowViolation(
+                        operation.Value.Syntax.GetLocation(),
+                        targetParam.Name,
+                        localHost.HostSymbol.Name,
+                        localHost.BorrowLocation);
+                }
+                else if (!isBorrowOut
+                    && (tempOut.IsBorrowed || tempOut.IsStaticBorrow)
+                    && LifetimeContractSemantics.IsOutputOwned(targetParam, contract))
+                {
+                    _diagnostics.ReportMove(
+                        LifetimeTransitionResultType.BORROWED,
+                        operation.Value.Syntax.GetLocation(),
+                        targetParam.Name,
+                        operation.Value.Syntax.GetLocation());
+                }
             }
 
             return;
@@ -357,6 +421,24 @@ internal sealed class LocalLifetimeWalker(
             return;
         }
 
+        if (LifetimeContractSemantics.TryGetOwnedSpec(operation.Parameter, out var ownedSpec)
+            && ownedSpec.ConditionParameter is not null)
+        {
+            var inv = operation.Parent as IInvocationOperation;
+            var crt = operation.Parent as IObjectCreationOperation;
+            var targetMethod = inv?.TargetMethod ?? crt?.Constructor;
+            if (targetMethod is not null
+                && LifetimeContractSemantics.EvaluateParameterCondition(
+                    inv,
+                    crt,
+                    ownedSpec.ConditionParameter,
+                    ownedSpec.ExpectedValue,
+                    targetMethod))
+            {
+                return;
+            }
+        }
+
         ReportReferencedUse(operation.Value, operation.Syntax.GetLocation());
     }
 
@@ -441,17 +523,14 @@ internal sealed class LocalLifetimeWalker(
                         continue;
                     }
 
-                    if (candidate.IsBorrowed && !candidate.IsStaticBorrow)
+                    if (!candidate.IsStaticBorrow
+                        && candidate.BorrowHosts.FirstOrDefault(h => h.HostIsLocal) is { HostSymbol: not null, } multiHost)
                     {
-                        var localHost = candidate.BorrowHosts.FirstOrDefault(h => h.HostIsLocal);
-                        if (localHost.HostSymbol is not null)
-                        {
-                            _diagnostics.ReportBorrowViolation(
-                                returnLocation,
-                                candidate.Symbol.Name,
-                                localHost.HostSymbol.Name,
-                                localHost.BorrowLocation);
-                        }
+                        _diagnostics.ReportBorrowViolation(
+                            returnLocation,
+                            candidate.Symbol.Name,
+                            multiHost.HostSymbol.Name,
+                            multiHost.BorrowLocation);
                     }
                     else if (candidate.IsUsing)
                     {
@@ -475,18 +554,25 @@ internal sealed class LocalLifetimeWalker(
             }
 
             if (owningMethod is not null
-                && TryCreateFromExpression(owningMethod, returnedValue, returnLocation, isUsing: false, out var tempResource)
-                && tempResource.IsBorrowed
-                && !tempResource.IsStaticBorrow)
+                && TryCreateFromExpression(owningMethod, returnedValue, returnLocation, isUsing: false, out var tempResource))
             {
-                var localHost = tempResource.BorrowHosts.FirstOrDefault(h => h.HostIsLocal);
-                if (localHost.HostSymbol is not null)
+                if (!tempResource.IsStaticBorrow
+                    && tempResource.BorrowHosts.FirstOrDefault(h => h.HostIsLocal) is { HostSymbol: not null, } localHost)
                 {
                     _diagnostics.ReportBorrowViolation(
                         returnLocation,
                         returnedValue.Syntax.ToString(),
                         localHost.HostSymbol.Name,
                         localHost.BorrowLocation);
+                }
+                else if ((tempResource.IsBorrowed || tempResource.IsStaticBorrow)
+                    && LifetimeContractSemantics.IsReturnOwned(owningMethod, contract))
+                {
+                    _diagnostics.ReportRelease(
+                        LifetimeTransitionResultType.BORROWED,
+                        returnLocation,
+                        returnedValue.Syntax.ToString(),
+                        returnLocation);
                 }
             }
 
@@ -498,23 +584,33 @@ internal sealed class LocalLifetimeWalker(
             return;
         }
 
-        if (resource.IsBorrowed && !resource.IsStaticBorrow)
+        if (!resource.IsStaticBorrow
+            && resource.BorrowHosts.FirstOrDefault(h => h.HostIsLocal) is { HostSymbol: not null, } hostEntry)
         {
-            var localHost = resource.BorrowHosts.FirstOrDefault(h => h.HostIsLocal);
-            if (localHost.HostSymbol is not null)
+            _diagnostics.ReportBorrowViolation(
+                returnLocation,
+                resource.Symbol.Name,
+                hostEntry.HostSymbol.Name,
+                hostEntry.BorrowLocation);
+            if (!resource.IsBorrowed)
             {
-                _diagnostics.ReportBorrowViolation(
-                    returnLocation,
-                    resource.Symbol.Name,
-                    localHost.HostSymbol.Name,
-                    localHost.BorrowLocation);
+                resource.Move();
             }
 
             return;
         }
 
-        if (resource.IsStaticBorrow)
+        if (resource.IsBorrowed || resource.IsStaticBorrow)
         {
+            if (owningMethod is not null && LifetimeContractSemantics.IsReturnOwned(owningMethod, contract))
+            {
+                _diagnostics.ReportRelease(
+                    LifetimeTransitionResultType.BORROWED,
+                    returnLocation,
+                    resource.Symbol.Name,
+                    resource.CreationLocation);
+            }
+
             return;
         }
 
@@ -572,6 +668,19 @@ internal sealed class LocalLifetimeWalker(
         {
             negated = !negated;
             unwrapped = notOp.Operand;
+        }
+
+        if (unwrapped is IIsNullOperation isNullOp)
+        {
+            var isNullBranch = negated ? !branchTaken : branchTaken;
+            if (isNullBranch
+                && store.TryResolveLifetimeObject(isNullOp.Operand, out var nullResource)
+                && nullResource.IsUsing)
+            {
+                nullResource.Release(allowUsingScopeExit: true);
+            }
+
+            return;
         }
 
         if (unwrapped is not IInvocationOperation invocation)
@@ -635,9 +744,10 @@ internal sealed class LocalLifetimeWalker(
             return false;
         }
 
-        var targetSymbol = LifetimeContractSemantics.GetReferencedSymbol(operation.Instance);
+        var targetSymbol = LifetimeContractSemantics.GetReferencedSymbol(State.Resolve(operation.Instance));
         if (targetSymbol is null || !State.TryGet(targetSymbol, out var resource))
         {
+            ReportDirectBorrowedRelease(operation, isCustomRelease);
             return true;
         }
 
@@ -655,7 +765,8 @@ internal sealed class LocalLifetimeWalker(
             _diagnostics);
 
         var result = resource.Release(allowUsingScopeExit: operation.IsImplicit);
-        if (!operation.IsImplicit)
+        if (!operation.IsImplicit
+            || result is LifetimeTransitionResultType.BORROWED or LifetimeTransitionResultType.ALREADY_MOVED)
         {
             _diagnostics.ReportRelease(
                 result,
@@ -844,6 +955,18 @@ internal sealed class LocalLifetimeWalker(
 
         if (!transfersOwnership)
         {
+            if ((prop is not null || field is not null)
+                && TryResolveAssignedBorrow(operation.Value, prop, field, out var escapingBorrow)
+                && !escapingBorrow.IsStaticBorrow
+                && escapingBorrow.BorrowHosts.FirstOrDefault(h => h.HostIsLocal) is { HostSymbol: not null, } localHost)
+            {
+                _diagnostics.ReportBorrowViolation(
+                    operation.Value.Syntax.GetLocation(),
+                    escapingBorrow.Symbol.Name,
+                    localHost.HostSymbol.Name,
+                    localHost.BorrowLocation);
+            }
+
             return;
         }
 
@@ -1103,6 +1226,59 @@ internal sealed class LocalLifetimeWalker(
 
         isAnnotated = false;
         return false;
+    }
+
+    private void ReportDirectBorrowedRelease(IInvocationOperation operation, bool isCustomRelease)
+    {
+        switch (State.Resolve(operation.Instance))
+        {
+            case IInvocationOperation inv when LifetimeContractSemantics.TryGetBorrowSpec(inv.TargetMethod, out _):
+                _diagnostics.ReportRelease(
+                    LifetimeTransitionResultType.BORROWED,
+                    operation.Syntax.GetLocation(),
+                    inv.TargetMethod.Name,
+                    inv.Syntax.GetLocation());
+                break;
+
+            case IPropertyReferenceOperation propRef
+                when LifetimeContractSemantics.TryGetBorrowSpec(propRef.Property, out _)
+                    || (mode != LifetimeAnalysisMode.AnnotatedOnly
+                        && !isCustomRelease
+                        && contract.IsDisposable(propRef.Property.Type)
+                        && !BuiltInContracts.IsExemptDisposableType(propRef.Property.Type)
+                        && !LifetimeContractSemantics.IsOwnedProperty(propRef.Property)
+                        && !LifetimeContractSemantics.IsCurrentInstanceReference(propRef.Instance, owningMethod?.ContainingType)):
+                _diagnostics.ReportRelease(
+                    LifetimeTransitionResultType.BORROWED,
+                    operation.Syntax.GetLocation(),
+                    propRef.Property.Name,
+                    propRef.Syntax.GetLocation());
+                break;
+
+            case IFieldReferenceOperation fieldRef when LifetimeContractSemantics.IsBorrowedField(fieldRef.Field):
+                _diagnostics.ReportRelease(
+                    LifetimeTransitionResultType.BORROWED,
+                    operation.Syntax.GetLocation(),
+                    fieldRef.Field.Name,
+                    fieldRef.Syntax.GetLocation());
+                break;
+        }
+    }
+
+    private bool TryResolveAssignedBorrow(
+        IOperation value,
+        IPropertySymbol? prop,
+        IFieldSymbol? field,
+        out LifetimeObject resolved)
+    {
+        if (State.TryResolveLifetimeObject(value, out resolved))
+        {
+            return true;
+        }
+
+        var targetSym = (ISymbol?)prop ?? field;
+        return targetSym is not null
+            && TryCreateFromExpression(targetSym, value, value.Syntax.GetLocation(), isUsing: false, out resolved);
     }
 
     private void ReportReferencedUse(IOperation? operation, Location location)

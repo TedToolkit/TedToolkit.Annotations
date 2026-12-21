@@ -153,9 +153,15 @@ internal sealed class BorrowLifetimeNllTests
 
             public sealed class C
             {
+                [return: Borrow]
                 public MemoryStream ReturnStatic() => Provider.GetShared();
 
+                [return: Borrow]
                 public MemoryStream ReturnCached() => Provider.GetCached("k");
+
+                public MemoryStream BadReturnStaticAsOwned() => Provider.GetShared();
+
+                public MemoryStream BadReturnParamAsOwned(MemoryStream borrowed) => borrowed;
 
                 public void BadDispose()
                 {
@@ -166,8 +172,8 @@ internal sealed class BorrowLifetimeNllTests
             """;
 
         var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
-        await Assert.That(diagnostics.Count).IsEqualTo(1);
-        await Assert.That(diagnostics[0].Id).IsEqualTo("TAL008");
+        await Assert.That(diagnostics.Count).IsEqualTo(3);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL008")).IsEqualTo(3);
     }
 
     /// <summary>
@@ -440,7 +446,179 @@ internal sealed class BorrowLifetimeNllTests
             """;
 
         var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(6);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL008")).IsEqualTo(0);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL009")).IsEqualTo(5);
+    }
+
+    /// <summary>
+    /// Verifies all <c>using</c> forms and direct disposal on borrowed or static resources report <c>TAL008</c>
+    /// and <c>using (ownedParam)</c> blocks move (<c>TAL011</c>).
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_reject_using_and_direct_dispose_on_borrows()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using System.Threading.Tasks;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class AsyncRes : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public sealed class Guard : IDisposable, IAsyncDisposable
+            {
+                [Owned] private readonly MemoryStream _s = new();
+                [Owned] private readonly AsyncRes _a = new();
+
+                [Borrow] public MemoryStream Value => _s;
+                [Borrow] public AsyncRes AsyncValue => _a;
+
+                public void Dispose() => _s.Dispose();
+                public ValueTask DisposeAsync() => _a.DisposeAsync();
+            }
+
+            public static class Provider
+            {
+                private static readonly MemoryStream _shared = new();
+
+                [return: Borrow]
+                public static MemoryStream GetShared() => _shared;
+            }
+
+            public sealed class Sink
+            {
+                public void Take([Owned] MemoryStream s) => s.Dispose();
+            }
+
+            public sealed class C
+            {
+                public async Task RejectUsingAndDirectDispose(Guard guard, MemoryStream borrowedParam)
+                {
+                    using var s1 = guard.Value;
+                    using var s2 = Provider.GetShared();
+                    await using var a1 = guard.AsyncValue;
+                    using (borrowedParam)
+                    {
+                        borrowedParam.WriteByte(1);
+                    }
+
+                    using (guard.Value)
+                    {
+                    }
+
+                    guard.Value.Dispose();
+                    Provider.GetShared().Dispose();
+                }
+
+                public void MoveOwnedParamInUsing([Owned] MemoryStream owned, Sink sink)
+                {
+                    using (owned)
+                    {
+                        sink.Take(owned);
+                    }
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(8);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL008")).IsEqualTo(7);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL011")).IsEqualTo(1);
+    }
+
+    /// <summary>
+    /// Verifies returning owned borrow wrappers and escaping borrows via fields, <c>out</c>, and loops report <c>TAL009</c>.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_reject_escaping_owned_wrapper_field_out_and_loop_borrows()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class View { public void Touch() { } }
+
+            public sealed class Host : IDisposable
+            {
+                [return: Borrow] public View GetView() => new();
+                public void Dispose() { }
+            }
+
+            public sealed class DisposableReader([Borrow] Stream stream) : IDisposable
+            {
+                public void Dispose() { }
+            }
+
+            public sealed class C
+            {
+                private View? _escapedView;
+
+                public DisposableReader ReturnInlineWrapper()
+                {
+                    using var ms = new MemoryStream();
+                    return new DisposableReader(ms);
+                }
+
+                public DisposableReader ReturnVarWrapper()
+                {
+                    using var ms = new MemoryStream();
+                    var r = new DisposableReader(ms);
+                    return r;
+                }
+
+                public void EscapeToField()
+                {
+                    using var h = new Host();
+                    _escapedView = h.GetView();
+                }
+
+                public void EscapeToOut(out View outView)
+                {
+                    using var h = new Host();
+                    outView = h.GetView();
+                }
+
+                public void EscapeToBorrowOut([Borrow] out View borrowOutView)
+                {
+                    using var h = new Host();
+                    borrowOutView = h.GetView();
+                }
+
+                public void LoopEscape()
+                {
+                    View? v = null;
+                    for (int i = 0; i < 2; i++)
+                    {
+                        using var h = new Host();
+                        v?.Touch();
+                        v = h.GetView();
+                    }
+                }
+
+                public void LoopValid()
+                {
+                    for (int i = 0; i < 2; i++)
+                    {
+                        using var h = new Host();
+                        var v = h.GetView();
+                        v.Touch();
+                    }
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(6);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL009")).IsEqualTo(6);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(0);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL008")).IsEqualTo(0);
     }
 }

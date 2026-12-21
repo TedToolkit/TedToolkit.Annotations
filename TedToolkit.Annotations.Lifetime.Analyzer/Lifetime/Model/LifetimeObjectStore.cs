@@ -29,7 +29,7 @@ internal sealed class LifetimeObjectStore
 
     private readonly IdentityProvider _identities;
 
-    private readonly HashSet<ILocalSymbol> _usingLocals;
+    private readonly HashSet<ISymbol> _usingSymbols;
 
     private readonly HashSet<ISymbol> _guaranteedReleaseSymbols;
 
@@ -44,33 +44,33 @@ internal sealed class LifetimeObjectStore
     /// <summary>
     /// Initializes a new instance of the <see cref="LifetimeObjectStore"/> class.
     /// </summary>
-    /// <param name="usingLocals">The usingLocals.</param>
+    /// <param name="usingSymbols">The usingSymbols.</param>
     /// <param name="guaranteedReleaseSymbols">The guaranteedReleaseSymbols.</param>
     internal LifetimeObjectStore(
-        HashSet<ILocalSymbol> usingLocals,
+        HashSet<ISymbol> usingSymbols,
         HashSet<ISymbol> guaranteedReleaseSymbols)
-        : this(new(), usingLocals, guaranteedReleaseSymbols)
+        : this(new(), usingSymbols, guaranteedReleaseSymbols)
     {
     }
 
     private LifetimeObjectStore(
         IdentityProvider identities,
-        HashSet<ILocalSymbol> usingLocals,
+        HashSet<ISymbol> usingSymbols,
         HashSet<ISymbol> guaranteedReleaseSymbols)
     {
         _identities = identities;
-        _usingLocals = usingLocals;
+        _usingSymbols = usingSymbols;
         _guaranteedReleaseSymbols = guaranteedReleaseSymbols;
     }
 
     /// <summary>
     /// Gets or performs IsUsingLocal.
     /// </summary>
-    /// <param name="local">The local.</param>
+    /// <param name="symbol">The local or parameter symbol.</param>
     /// <returns>The result.</returns>
-    internal bool IsUsingLocal(ILocalSymbol local)
+    internal bool IsUsingLocal(ISymbol symbol)
     {
-        return _usingLocals.Contains(local);
+        return _usingSymbols.Contains(symbol);
     }
 
     /// <summary>
@@ -306,7 +306,7 @@ internal sealed class LifetimeObjectStore
     /// <returns>The result.</returns>
     internal LifetimeObjectStore Clone()
     {
-        var clone = new LifetimeObjectStore(_identities, _usingLocals, _guaranteedReleaseSymbols);
+        var clone = new LifetimeObjectStore(_identities, _usingSymbols, _guaranteedReleaseSymbols);
         foreach (var resource in _allObjects.Values)
         {
             clone._allObjects.Add(resource.Identity, resource.Clone());

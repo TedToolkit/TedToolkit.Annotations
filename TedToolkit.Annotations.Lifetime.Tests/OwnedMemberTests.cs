@@ -319,4 +319,47 @@ internal sealed class OwnedMemberTests
         await Assert.That(diagnostics.Count).IsEqualTo(1);
         await Assert.That(diagnostics[0].Id).IsEqualTo("TAL006");
     }
+
+    /// <summary>
+    /// Verifies <c>Interlocked.Exchange</c> release patterns satisfy member disposal (<c>TAL013</c>).
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_recognize_interlocked_exchange_disposal()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using System.Threading;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class InterlockedInline : IDisposable
+            {
+                [Owned] private MemoryStream? _s = new();
+                public void Dispose() => Interlocked.Exchange(ref _s, null)?.Dispose();
+            }
+
+            public sealed class InterlockedLocal : IDisposable
+            {
+                [Owned] private MemoryStream? _s = new();
+
+                public void Dispose()
+                {
+                    var old = Interlocked.Exchange(ref _s, null);
+                    old?.Dispose();
+                }
+            }
+
+            public sealed class InterlockedSwap : IDisposable
+            {
+                [Owned] private MemoryStream? _s = new();
+
+                public void Replace() => Interlocked.Exchange(ref _s, new MemoryStream())?.Dispose();
+                public void Dispose() => Interlocked.Exchange(ref _s, null)?.Dispose();
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics).IsEmpty();
+    }
 }

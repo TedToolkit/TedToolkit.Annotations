@@ -19,7 +19,7 @@ namespace TedToolkit.Annotations.Analyzer.Lifetime.Model;
 /// </summary>
 internal sealed class LifetimeObjectStore
 {
-    private readonly Dictionary<ISymbol, LifetimeObject> _objects = new(SymbolEqualityComparer.Default);
+    private readonly Dictionary<ISymbol, List<LifetimeObject>> _objects = new(SymbolEqualityComparer.Default);
 
     private readonly Dictionary<int, LifetimeObject> _allObjects = [];
 
@@ -117,7 +117,28 @@ internal sealed class LifetimeObjectStore
     /// <param name="lifetimeObject">The lifetimeObject.</param>
     internal void Set(ISymbol symbol, LifetimeObject lifetimeObject)
     {
-        _objects[symbol] = lifetimeObject;
+        _objects[symbol] = [lifetimeObject,];
+        _allObjects[lifetimeObject.Identity] = lifetimeObject;
+    }
+
+    /// <summary>
+    /// Adds an additional bound <see cref="LifetimeObject"/> to <paramref name="symbol"/> (for multi-branch merges).
+    /// </summary>
+    /// <param name="symbol">The symbol.</param>
+    /// <param name="lifetimeObject">The lifetime object.</param>
+    internal void AddBinding(ISymbol symbol, LifetimeObject lifetimeObject)
+    {
+        if (!_objects.TryGetValue(symbol, out var list))
+        {
+            list = [];
+            _objects[symbol] = list;
+        }
+
+        if (!list.Any(existing => existing.Identity == lifetimeObject.Identity))
+        {
+            list.Add(lifetimeObject);
+        }
+
         _allObjects[lifetimeObject.Identity] = lifetimeObject;
     }
 
@@ -129,7 +150,24 @@ internal sealed class LifetimeObjectStore
     /// <returns>The result.</returns>
     internal bool TryGet(ISymbol symbol, out LifetimeObject lifetimeObject)
     {
-        return _objects.TryGetValue(symbol, out lifetimeObject!);
+        if (_objects.TryGetValue(symbol, out var list) && list.Count > 0)
+        {
+            lifetimeObject = list[0];
+            return true;
+        }
+
+        lifetimeObject = null!;
+        return false;
+    }
+
+    /// <summary>
+    /// Gets all <see cref="LifetimeObject"/> instances currently bound to <paramref name="symbol"/>.
+    /// </summary>
+    /// <param name="symbol">The symbol.</param>
+    /// <returns>The bound lifetime objects.</returns>
+    internal IReadOnlyList<LifetimeObject> GetBoundObjects(ISymbol symbol)
+    {
+        return _objects.TryGetValue(symbol, out var list) ? list : Array.Empty<LifetimeObject>();
     }
 
     /// <summary>
@@ -147,7 +185,13 @@ internal sealed class LifetimeObjectStore
     /// <returns>The result.</returns>
     internal IEnumerable<KeyValuePair<ISymbol, LifetimeObject>> GetBindings()
     {
-        return _objects;
+        foreach (var pair in _objects)
+        {
+            foreach (var obj in pair.Value)
+            {
+                yield return new(pair.Key, obj);
+            }
+        }
     }
 
     /// <summary>
@@ -159,7 +203,7 @@ internal sealed class LifetimeObjectStore
     internal bool TryResolveLifetimeObject(IOperation? operation, out LifetimeObject lifetimeObject)
     {
         var symbol = LifetimeContractSemantics.GetReferencedSymbol(Resolve(operation));
-        if (symbol is not null && _objects.TryGetValue(symbol, out lifetimeObject!))
+        if (symbol is not null && TryGet(symbol, out lifetimeObject))
         {
             return true;
         }
@@ -205,11 +249,15 @@ internal sealed class LifetimeObjectStore
             || !_captureOrigins.TryGetValue(captureRef.Id, out var origins))
         {
             var symbol = LifetimeContractSemantics.GetReferencedSymbol(operation);
-            if (symbol is not null
-                && _objects.TryGetValue(symbol, out var obj)
-                && !results.Any(existing => existing.Identity == obj.Identity))
+            if (symbol is not null && _objects.TryGetValue(symbol, out var boundList))
             {
-                results.Add(obj);
+                foreach (var obj in boundList)
+                {
+                    if (!results.Any(existing => existing.Identity == obj.Identity))
+                    {
+                        results.Add(obj);
+                    }
+                }
             }
 
             return;
@@ -314,7 +362,7 @@ internal sealed class LifetimeObjectStore
 
         foreach (var pair in _objects)
         {
-            clone._objects.Add(pair.Key, clone._allObjects[pair.Value.Identity]);
+            clone._objects.Add(pair.Key, [.. pair.Value.Select(o => clone._allObjects[o.Identity]),]);
         }
 
         foreach (var pair in _captureOrigins)
@@ -347,8 +395,9 @@ internal sealed class LifetimeObjectStore
 
         foreach (var pair in _objects)
         {
-            if (!other._objects.TryGetValue(pair.Key, out var otherResource)
-                || pair.Value.Identity != otherResource.Identity)
+            if (!other._objects.TryGetValue(pair.Key, out var otherList)
+                || pair.Value.Count != otherList.Count
+                || !pair.Value.Select(o => o.Identity).SequenceEqual(otherList.Select(o => o.Identity)))
             {
                 return false;
             }
@@ -383,7 +432,7 @@ internal sealed class LifetimeObjectStore
 
         foreach (var pair in source._objects)
         {
-            _objects.Add(pair.Key, pair.Value);
+            _objects.Add(pair.Key, [.. pair.Value,]);
         }
 
         foreach (var pair in source._captureOrigins)
@@ -421,20 +470,19 @@ internal sealed class LifetimeObjectStore
 
         foreach (var pair in second._objects)
         {
-            if (first._objects.TryGetValue(pair.Key, out var firstResource))
+            if (merged._objects.TryGetValue(pair.Key, out var existingList))
             {
-                if (firstResource.Identity == pair.Value.Identity)
+                foreach (var secondObj in pair.Value)
                 {
-                    merged._objects[pair.Key] = merged._allObjects[pair.Value.Identity];
-                }
-                else
-                {
-                    merged._objects.Remove(pair.Key);
+                    if (!existingList.Any(o => o.Identity == secondObj.Identity))
+                    {
+                        existingList.Add(merged._allObjects[secondObj.Identity]);
+                    }
                 }
             }
             else
             {
-                merged._objects[pair.Key] = merged._allObjects[pair.Value.Identity];
+                merged._objects[pair.Key] = [.. pair.Value.Select(o => merged._allObjects[o.Identity]),];
             }
         }
 

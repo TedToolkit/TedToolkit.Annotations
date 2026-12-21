@@ -621,4 +621,80 @@ internal sealed class BorrowLifetimeNllTests
         await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(0);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL008")).IsEqualTo(0);
     }
+
+    /// <summary>
+    /// Verifies parameter-driven <c>[Borrow]</c> and <c>[Borrow(Static = true)]</c> contracts across assembly metadata.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_enforce_parameter_borrow_and_static_borrow_across_assemblies()
+    {
+        const string libSource = """
+            using System;
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class DisposableReader([Borrow] Stream stream) : IDisposable
+            {
+                public void Read() { }
+                public void Dispose() { }
+            }
+
+            public static class Picker
+            {
+                [return: Borrow]
+                public static MemoryStream Pick([Borrow] MemoryStream a, [Borrow] MemoryStream b) => a;
+            }
+
+            public static class Provider
+            {
+                private static readonly MemoryStream _shared = new();
+
+                [return: Borrow(Static = true)]
+                public static MemoryStream GetCached(string key) => _shared;
+            }
+            """;
+
+        var libRef = await LifetimeAnalyzerTestHelper.CompileToMetadataReferenceAsync(libSource).ConfigureAwait(false);
+
+        const string callerSource = """
+            using System.IO;
+
+            public sealed class Caller
+            {
+                public void ValidUsage()
+                {
+                    using var a = new MemoryStream();
+                    using var b = new MemoryStream();
+                    var picked = Picker.Pick(a, b);
+                    _ = picked.Length;
+
+                    using var reader = new DisposableReader(a);
+                    reader.Read();
+                }
+
+                public void Violations()
+                {
+                    var a = new MemoryStream();
+                    using var b = new MemoryStream();
+                    var picked = Picker.Pick(a, b);
+                    a.Dispose();
+                    _ = picked.Length;
+
+                    var s = new MemoryStream();
+                    using var reader = new DisposableReader(s);
+                    s.Dispose();
+                    reader.Read();
+
+                    var cached = Provider.GetCached("k");
+                    cached.Dispose();
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(callerSource, additionalReferences: libRef).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(3);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL009")).IsEqualTo(2);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL008")).IsEqualTo(1);
+    }
 }

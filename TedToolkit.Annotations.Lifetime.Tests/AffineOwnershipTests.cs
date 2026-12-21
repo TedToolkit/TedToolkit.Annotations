@@ -879,4 +879,100 @@ internal sealed class AffineOwnershipTests
         await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(1);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL008")).IsEqualTo(1);
     }
+
+    /// <summary>
+    /// Verifies multi-branch assignments (<c>if/else</c>, <c>switch</c>) and mixed coalesce
+    /// (<c>borrowed ?? new()</c>) track all possible resource bindings accurately.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_handle_branch_assigned_resources_and_mixed_coalesce_borrow_owned()
+    {
+        const string source = """
+            using System.IO;
+
+            public sealed class C
+            {
+                public void BranchAssignThenDispose(bool cond)
+                {
+                    MemoryStream ms;
+                    if (cond)
+                    {
+                        ms = new MemoryStream();
+                    }
+                    else
+                    {
+                        ms = new MemoryStream();
+                    }
+
+                    ms.Dispose();
+                }
+
+                public void BranchAssignDoubleDispose(bool cond)
+                {
+                    MemoryStream ms;
+                    if (cond)
+                    {
+                        ms = new MemoryStream();
+                    }
+                    else
+                    {
+                        ms = new MemoryStream();
+                    }
+
+                    ms.Dispose();
+                    ms.Dispose();
+                }
+
+                public MemoryStream BranchAssignThenReturn(bool cond)
+                {
+                    MemoryStream ms;
+                    if (cond)
+                    {
+                        ms = new MemoryStream();
+                    }
+                    else
+                    {
+                        ms = new MemoryStream();
+                    }
+
+                    return ms;
+                }
+
+                public void SwitchAssignThenDispose(int k)
+                {
+                    MemoryStream ms;
+                    switch (k)
+                    {
+                        case 0:
+                            ms = new MemoryStream();
+                            break;
+                        default:
+                            ms = new MemoryStream();
+                            break;
+                    }
+
+                    ms.Dispose();
+                }
+
+                public void CoalesceBorrowedAndOwnedDispose(MemoryStream? existing)
+                {
+                    var ms = existing ?? new MemoryStream();
+                    ms.Dispose();
+                }
+
+                public void CoalesceBorrowedAndOwnedLeak(MemoryStream? existing)
+                {
+                    var ms = existing ?? new MemoryStream();
+                    _ = ms.Length;
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(3);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL001")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL008")).IsEqualTo(1);
+    }
 }

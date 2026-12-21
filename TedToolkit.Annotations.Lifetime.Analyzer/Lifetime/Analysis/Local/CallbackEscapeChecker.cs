@@ -45,6 +45,12 @@ internal static class CallbackEscapeChecker
 
         if (resolved is IMethodReferenceOperation methodRef)
         {
+            if (methodRef.Method.MethodKind == MethodKind.LocalFunction && graph is not null)
+            {
+                CheckLocalFunctionCapture(methodRef.Method, state, graph, mode, isAnnotatedBoundary, diagnostics);
+                return;
+            }
+
             var instanceSymbol = LifetimeContractSemantics.GetReferencedSymbol(state.Resolve(methodRef.Instance));
             if (instanceSymbol is not null)
             {
@@ -101,6 +107,46 @@ internal static class CallbackEscapeChecker
         }
 
         return null;
+    }
+
+    private static void CheckLocalFunctionCapture(
+        IMethodSymbol localFunction,
+        LifetimeObjectStore state,
+        ControlFlowGraph graph,
+        LifetimeAnalysisMode mode,
+        bool isAnnotatedBoundary,
+        LifetimeDiagnosticReporter diagnostics)
+    {
+        for (var current = graph; current is not null; current = current.Parent)
+        {
+            if (!current.LocalFunctions.Contains(localFunction, SymbolEqualityComparer.Default))
+            {
+                continue;
+            }
+
+            var localGraph = current.GetLocalFunctionControlFlowGraph(localFunction);
+            var collector = new CaptureChecker(localFunction);
+            foreach (var block in localGraph.Blocks)
+            {
+                foreach (var op in block.Operations)
+                {
+                    collector.Visit(op);
+                }
+
+                collector.Visit(block.BranchValue);
+            }
+
+            var reported = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+            foreach (var (symbol, location) in collector.Captured)
+            {
+                if (reported.Add(symbol))
+                {
+                    ReportIfShortLived(symbol, location, state, mode, isAnnotatedBoundary, diagnostics);
+                }
+            }
+
+            return;
+        }
     }
 
     private static void ReportIfShortLived(

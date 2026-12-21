@@ -144,6 +144,9 @@ internal static class OwnedMemberLifetimeAnalysis
                     ownerType,
                     out member);
 
+            case IInvocationOperation invocation when IsInterlockedExchange(invocation):
+                return TryGetCurrentInstanceMember(invocation.Arguments[0].Value, ownerType, out member);
+
             case IConversionOperation conversion:
                 return TryGetCurrentInstanceMember(conversion.Operand, ownerType, out member);
 
@@ -151,6 +154,14 @@ internal static class OwnedMemberLifetimeAnalysis
                 member = null;
                 return false;
         }
+    }
+
+    private static bool IsInterlockedExchange(IInvocationOperation invocation)
+    {
+        return invocation.TargetMethod.Name == "Exchange"
+            && invocation.TargetMethod.ContainingType?.Name == "Interlocked"
+            && invocation.TargetMethod.ContainingType.ContainingNamespace?.ToDisplayString() == "System.Threading"
+            && invocation.Arguments.Length >= 1;
     }
 
     private static bool IsReleaseInvocation(IMethodSymbol method, DisposableContract contract)
@@ -821,10 +832,48 @@ internal static class OwnedMemberLifetimeAnalysis
         INamedTypeSymbol ownerType,
         DisposableContract contract) : OperationWalker
     {
+        private readonly Dictionary<ILocalSymbol, ISymbol> _aliases = new(SymbolEqualityComparer.Default);
+
         /// <summary>
         /// Gets or performs Released.
         /// </summary>
         internal HashSet<ISymbol> Released { get; } = new(SymbolEqualityComparer.Default);
+
+        /// <inheritdoc />
+        public override void VisitVariableDeclarator(IVariableDeclaratorOperation operation)
+        {
+            base.VisitVariableDeclarator(operation);
+            if (operation.Initializer?.Value is not { } value
+                || !TryGetCurrentInstanceMember(value, ownerType, out var member)
+                || member is null
+                || !candidateMembers.Contains(member))
+            {
+                return;
+            }
+
+            _aliases[operation.Symbol] = member;
+        }
+
+        /// <inheritdoc />
+        public override void VisitSimpleAssignment(ISimpleAssignmentOperation operation)
+        {
+            base.VisitSimpleAssignment(operation);
+            if (LifetimeContractSemantics.GetReferencedLocal(operation.Target) is not { } local)
+            {
+                return;
+            }
+
+            if (TryGetCurrentInstanceMember(operation.Value, ownerType, out var member)
+                && member is not null
+                && candidateMembers.Contains(member))
+            {
+                _aliases[local] = member;
+            }
+            else
+            {
+                _aliases.Remove(local);
+            }
+        }
 
         /// <summary>
         /// Gets or performs VisitConditionalAccess.
@@ -834,10 +883,19 @@ internal static class OwnedMemberLifetimeAnalysis
         {
             base.VisitConditionalAccess(operation);
             if (operation.WhenNotNull is not IInvocationOperation invocation
-                || !IsReleaseInvocation(invocation.TargetMethod, contract)
-                || !TryGetCurrentInstanceMember(operation.Operation, ownerType, out var member)
-                || member is null
-                || !candidateMembers.Contains(member))
+                || !IsReleaseInvocation(invocation.TargetMethod, contract))
+            {
+                return;
+            }
+
+            if ((!TryGetCurrentInstanceMember(operation.Operation, ownerType, out var member) || member is null)
+                && (!(LifetimeContractSemantics.GetReferencedLocal(operation.Operation) is { } local)
+                    || !_aliases.TryGetValue(local, out member)))
+            {
+                return;
+            }
+
+            if (member is null || !candidateMembers.Contains(member))
             {
                 return;
             }

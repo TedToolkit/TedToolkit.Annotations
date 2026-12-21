@@ -134,4 +134,42 @@ internal sealed class CallbackEscapeTests
         var tal010 = diagnostics.Where(d => d.Id == "TAL010").ToList();
         await Assert.That(tal010.Count).IsEqualTo(3);
     }
+
+    /// <summary>
+    /// Verifies escaping local-function delegates capturing short-lived local resources report <c>TAL010</c>.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_detect_TAL010_when_local_function_capturing_resource_escapes()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using System.Threading.Tasks;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class Runner
+            {
+                public void Subscribe([Owned] Action action) { }
+            }
+
+            public sealed class C
+            {
+                public void EscapingLocalFunc(Runner runner)
+                {
+                    using var ms = new MemoryStream();
+                    void Local() => ms.WriteByte(1);
+                    void Safe() { }
+
+                    runner.Subscribe(Local);
+                    _ = Task.Run(Local);
+                    runner.Subscribe(Safe);
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(2);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL010")).IsEqualTo(2);
+    }
 }

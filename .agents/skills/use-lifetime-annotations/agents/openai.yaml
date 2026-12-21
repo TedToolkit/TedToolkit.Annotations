@@ -1,0 +1,4 @@
+interface:
+  display_name: "Use Lifetime Annotations"
+  short_description: "Declare affine ownership, NLL borrows, and release lifetimes."
+  default_prompt: "Use $use-lifetime-annotations to annotate and verify resource ownership, borrowing, and release lifetimes."

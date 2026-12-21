@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype"><value>text/microsoft-resx</value></resheader>
+  <resheader name="version"><value>2.0</value></resheader>
+  <resheader name="reader"><value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
+  <resheader name="writer"><value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
+  <data name="TAL001Title" xml:space="preserve"><value>资源被重复释放</value></data>
+  <data name="TAL001Message" xml:space="preserve"><value>资源“{0}”被重复释放或归还</value></data>
+  <data name="TAL002Title" xml:space="preserve"><value>使用了已释放的资源</value></data>
+  <data name="TAL002Message" xml:space="preserve"><value>资源“{0}”在释放或归还后仍被使用</value></data>
+  <data name="TAL003Title" xml:space="preserve"><value>资源在所有权转移后仍被使用</value></data>
+  <data name="TAL003Message" xml:space="preserve"><value>资源“{0}”的所有权转移后仍被使用或再次转移</value></data>
+  <data name="TAL004Title" xml:space="preserve"><value>本地拥有的资源未被释放</value></data>
+  <data name="TAL004Message" xml:space="preserve"><value>资源“{0}”既未释放，也未转移给其他所有者</value></data>
+  <data name="TAL005Title" xml:space="preserve"><value>返回了已释放或由 using 管理的资源</value></data>
+  <data name="TAL005Message" xml:space="preserve"><value>资源“{0}”在释放后或由 using 管理时不能被返回</value></data>
+  <data name="TAL006Title" xml:space="preserve"><value>拥有的资源在释放前被覆盖</value></data>
+  <data name="TAL006Message" xml:space="preserve"><value>拥有的资源“{0}”在被覆盖前必须先释放或转移所有权</value></data>
+  <data name="TAL007Title" xml:space="preserve"><value>异步释放结果未被观察</value></data>
+  <data name="TAL007Message" xml:space="preserve"><value>异步释放资源“{0}”的结果必须被等待或返回</value></data>
+  <data name="TAL008Title" xml:space="preserve"><value>借用的资源不得释放或转移</value></data>
+  <data name="TAL008Message" xml:space="preserve"><value>资源“{0}”是借用资源，不得释放或转移给 Owned 目标</value></data>
+  <data name="TAL009Title" xml:space="preserve"><value>借用生命周期违约</value></data>
+  <data name="TAL009Message" xml:space="preserve"><value>借用“{0}”的生命周期不能超过宿主“{1}”</value></data>
+  <data name="TAL010Title" xml:space="preserve"><value>逃逸回调捕获了短生命周期资源</value></data>
+  <data name="TAL010Message" xml:space="preserve"><value>逃逸回调捕获了“{0}”，该资源的生命周期可能在回调执行前结束</value></data>
+  <data name="TAL011Title" xml:space="preserve"><value>不能转移由 using 管理的资源所有权</value></data>
+  <data name="TAL011Message" xml:space="preserve"><value>资源“{0}”由 using 语句管理，不能转移其所有权</value></data>
+  <data name="TAL012Title" xml:space="preserve"><value>拥有成员的类型缺少兼容的释放契约</value></data>
+  <data name="TAL012Message" xml:space="preserve"><value>类型“{0}”拥有成员“{1}”，但未实现所需的释放契约</value></data>
+  <data name="TAL013Title" xml:space="preserve"><value>拥有的成员未被释放</value></data>
+  <data name="TAL013Message" xml:space="preserve"><value>拥有的成员“{0}”未在包含类型的释放方法中释放或转移</value></data>
+  <data name="TAL014Title" xml:space="preserve"><value>生命周期契约无效</value></data>
+  <data name="TAL014Message" xml:space="preserve"><value>“{0}”上的生命周期注解无效或引用了未知符号</value></data>
+  <data name="TAL015Title" xml:space="preserve"><value>生命周期契约与基类或接口成员冲突</value></data>
+  <data name="TAL015Message" xml:space="preserve"><value>“{0}”上的生命周期契约与重写或实现的接口成员冲突</value></data>
+  <data name="TAL004CodeFixTitle" xml:space="preserve"><value>使用 'using' 释放</value></data>
+  <data name="TAL007CodeFixTitle" xml:space="preserve"><value>等待 'DisposeAsync()'</value></data>
+  <data name="TAL013CodeFixTitle" xml:space="preserve"><value>在释放方法中释放拥有成员</value></data>
+</root>

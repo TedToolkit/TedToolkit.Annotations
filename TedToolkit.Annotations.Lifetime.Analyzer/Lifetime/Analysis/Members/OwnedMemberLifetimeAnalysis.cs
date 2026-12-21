@@ -336,25 +336,14 @@ internal static class OwnedMemberLifetimeAnalysis
                 return;
             }
 
-            if (_releaseMethods.Contains(method))
-            {
-                return;
-            }
-
-            var overwriteCollector = new OverwriteCollector(_candidateMembers, _type, _contract);
-            foreach (var block in context.OperationBlocks)
-            {
-                overwriteCollector.Visit(block);
-            }
-
-            if (overwriteCollector.Entries.Count == 0)
+            if (_releaseMethods.Contains(method) || summary.Overwrites.Count == 0)
             {
                 return;
             }
 
             lock (_gate)
             {
-                foreach (var entry in overwriteCollector.Entries)
+                foreach (var entry in summary.Overwrites)
                 {
                     _overwrites.Add((method, entry.Member, entry.Location));
                 }
@@ -586,7 +575,7 @@ internal static class OwnedMemberLifetimeAnalysis
                 return new();
             }
 
-            var doubleReleases = new List<(ISymbol Member, Location Location)>();
+            var collectOverwrites = method.MethodKind != MethodKind.Constructor && !_releaseMethods.Contains(method);
             var disposingParameter = DisposableContract.IsDisposeBoolMethod(method) ? method.Parameters[0] : null;
             var successors = LifetimeControlFlow.BuildSuccessors(graph, disposingParameter);
             var inputs = LifetimeControlFlow.RunWorklist(
@@ -596,31 +585,113 @@ internal static class OwnedMemberLifetimeAnalysis
                 state => state.Clone(),
                 ReleasedMembers.Intersect,
                 (a, b) => a.SetEquals(b),
-                (block, input) =>
-                {
-                    var output = input.Clone();
-                    var collector = new BlockReleaseCollector(output, _candidateMembers, _type, _contract, doubleReleases);
-                    foreach (var op in block.Operations)
-                    {
-                        collector.Visit(op);
-                    }
+                (block, input) => ProcessBlock(block, input, doubleReleases: null, overwrites: null),
+                cancellationToken,
+                ApplyNullGuardEdge);
 
-                    collector.Visit(block.BranchValue);
-                    return output;
-                },
-                cancellationToken);
-
-            var result = inputs[graph.Blocks.Length - 1] ?? new();
-            var conditionalCollector = new UnconditionalConditionalReleaseCollector(_candidateMembers, _type, _contract);
-            foreach (var op in operationBlocks)
+            var doubleReleases = new List<(ISymbol Member, Location Location)>();
+            var overwrites = new List<(ISymbol Member, Location Location)>();
+            foreach (var block in graph.Blocks)
             {
-                conditionalCollector.Visit(op);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (inputs[block.Ordinal] is not { } input)
+                {
+                    continue;
+                }
+
+                _ = ProcessBlock(block, input, doubleReleases, collectOverwrites ? overwrites : null);
             }
 
-            result.Released.UnionWith(conditionalCollector.Released);
+            var result = inputs[graph.Blocks.Length - 1] ?? new();
             result.DoubleReleases.AddRange(doubleReleases);
+            result.Overwrites.AddRange(overwrites);
             return result;
         }
+
+        private ReleasedMembers ProcessBlock(
+            BasicBlock block,
+            ReleasedMembers input,
+            List<(ISymbol Member, Location Location)>? doubleReleases,
+            List<(ISymbol Member, Location Location)>? overwrites)
+        {
+            var output = input.Clone();
+            var collector = new BlockReleaseCollector(output, _candidateMembers, _type, _contract, doubleReleases, overwrites);
+            foreach (var op in block.Operations)
+            {
+                collector.Visit(op);
+            }
+
+            collector.Visit(block.BranchValue);
+            return output;
+        }
+
+        private ReleasedMembers ApplyNullGuardEdge(BasicBlock block, int successor, ReleasedMembers output)
+        {
+            if (block.BranchValue is null || block.ConditionalSuccessor is null)
+            {
+                return output;
+            }
+
+            bool branchTaken;
+            if (block.ConditionalSuccessor.Destination?.Ordinal == successor)
+            {
+                branchTaken = block.ConditionKind == ControlFlowConditionKind.WhenTrue;
+            }
+            else if (block.FallThroughSuccessor?.Destination?.Ordinal == successor)
+            {
+                branchTaken = block.ConditionKind == ControlFlowConditionKind.WhenFalse;
+            }
+            else
+            {
+                return output;
+            }
+
+            if (!LifetimeControlFlow.TryGetNullCheckOperand(block.BranchValue, out var nullOperand, out var trueMeansNull)
+                || branchTaken != trueMeansNull
+                || ResolveMember(nullOperand, output, _candidateMembers, _type) is not { } member)
+            {
+                return output;
+            }
+
+            var cloned = output.Clone();
+            cloned.Released.Add(member);
+            return cloned;
+        }
+    }
+
+    private static ISymbol? ResolveMember(
+        IOperation? value,
+        ReleasedMembers state,
+        HashSet<ISymbol> candidateMembers,
+        INamedTypeSymbol ownerType)
+    {
+        while (value is IConversionOperation or IParenthesizedOperation)
+        {
+            value = value is IConversionOperation conversion
+                ? conversion.Operand
+                : ((IParenthesizedOperation)value).Operand;
+        }
+
+        if (value is IFlowCaptureReferenceOperation captureRef
+            && state.FlowCaptures.TryGetValue(captureRef.Id, out var captured))
+        {
+            return captured;
+        }
+
+        if (TryGetCurrentInstanceMember(value, ownerType, out var member)
+            && member is not null
+            && candidateMembers.Contains(member))
+        {
+            return member;
+        }
+
+        if (LifetimeContractSemantics.GetReferencedLocal(value) is not { } local
+            || !state.MemberAliases.TryGetValue(local, out var aliased))
+        {
+            return null;
+        }
+
+        return aliased;
     }
 
     /// <summary>
@@ -644,9 +715,19 @@ internal static class OwnedMemberLifetimeAnalysis
         internal Dictionary<ILocalSymbol, ISymbol> MemberAliases { get; } = new(SymbolEqualityComparer.Default);
 
         /// <summary>
+        /// Gets or performs FlowCaptures.
+        /// </summary>
+        internal Dictionary<CaptureId, ISymbol> FlowCaptures { get; } = [];
+
+        /// <summary>
         /// Gets or performs DoubleReleases.
         /// </summary>
         internal List<(ISymbol Member, Location Location)> DoubleReleases { get; } = [];
+
+        /// <summary>
+        /// Gets or performs Overwrites.
+        /// </summary>
+        internal List<(ISymbol Member, Location Location)> Overwrites { get; } = [];
 
         /// <summary>
         /// Gets or performs Clone.
@@ -660,6 +741,11 @@ internal static class OwnedMemberLifetimeAnalysis
             foreach (var pair in MemberAliases)
             {
                 clone.MemberAliases.Add(pair.Key, pair.Value);
+            }
+
+            foreach (var pair in FlowCaptures)
+            {
+                clone.FlowCaptures.Add(pair.Key, pair.Value);
             }
 
             return clone;
@@ -677,6 +763,10 @@ internal static class OwnedMemberLifetimeAnalysis
                 && MemberAliases.Count == other.MemberAliases.Count
                 && MemberAliases.All(pair =>
                     other.MemberAliases.TryGetValue(pair.Key, out var member)
+                    && SymbolEqualityComparer.Default.Equals(pair.Value, member))
+                && FlowCaptures.Count == other.FlowCaptures.Count
+                && FlowCaptures.All(pair =>
+                    other.FlowCaptures.TryGetValue(pair.Key, out var member)
                     && SymbolEqualityComparer.Default.Equals(pair.Value, member));
         }
 
@@ -700,6 +790,15 @@ internal static class OwnedMemberLifetimeAnalysis
                 }
             }
 
+            foreach (var pair in result.FlowCaptures.ToList())
+            {
+                if (!second.FlowCaptures.TryGetValue(pair.Key, out var member)
+                    || !SymbolEqualityComparer.Default.Equals(pair.Value, member))
+                {
+                    result.FlowCaptures.Remove(pair.Key);
+                }
+            }
+
             return result;
         }
     }
@@ -712,13 +811,48 @@ internal static class OwnedMemberLifetimeAnalysis
     /// <param name="ownerType">The ownerType.</param>
     /// <param name="contract">The contract.</param>
     /// <param name="doubleReleases">The doubleReleases.</param>
+    /// <param name="overwrites">The overwrites.</param>
     private sealed class BlockReleaseCollector(
         ReleasedMembers released,
         HashSet<ISymbol> candidateMembers,
         INamedTypeSymbol ownerType,
         DisposableContract contract,
-        List<(ISymbol Member, Location Location)> doubleReleases) : OperationWalker
+        List<(ISymbol Member, Location Location)>? doubleReleases,
+        List<(ISymbol Member, Location Location)>? overwrites) : OperationWalker
     {
+        /// <inheritdoc />
+        public override void VisitFlowCapture(IFlowCaptureOperation operation)
+        {
+            base.VisitFlowCapture(operation);
+            if (OwnedMemberLifetimeAnalysis.ResolveMember(operation.Value, released, candidateMembers, ownerType) is { } member)
+            {
+                released.FlowCaptures[operation.Id] = member;
+            }
+            else
+            {
+                released.FlowCaptures.Remove(operation.Id);
+            }
+        }
+
+        /// <inheritdoc />
+        public override void VisitIsPattern(IIsPatternOperation operation)
+        {
+            base.VisitIsPattern(operation);
+            if (LifetimeControlFlow.GetPatternDeclaredLocal(operation.Pattern) is not { } declaredLocal)
+            {
+                return;
+            }
+
+            if (OwnedMemberLifetimeAnalysis.ResolveMember(operation.Value, released, candidateMembers, ownerType) is { } member)
+            {
+                released.MemberAliases[declaredLocal] = member;
+            }
+            else
+            {
+                released.MemberAliases.Remove(declaredLocal);
+            }
+        }
+
         /// <summary>
         /// Gets or performs VisitVariableDeclarator.
         /// </summary>
@@ -741,14 +875,32 @@ internal static class OwnedMemberLifetimeAnalysis
                 SetAlias(targetLocal, operation.Value);
             }
 
-            if (!(LifetimeContractSemantics.GetReferencedProperty(operation.Target) is { } prop)
-                || !LifetimeContractSemantics.IsOwnedProperty(prop)
-                || !(ResolveMember(operation.Value) is { } assignedMember))
+            if (LifetimeContractSemantics.GetReferencedProperty(operation.Target) is { } prop
+                && LifetimeContractSemantics.IsOwnedProperty(prop)
+                && ResolveMember(operation.Value) is { } assignedMember)
+            {
+                RecordRelease(assignedMember, operation.Value.Syntax.GetLocation());
+            }
+
+            if (!TryGetCurrentInstanceMember(operation.Target, ownerType, out var targetMember)
+                || targetMember is null
+                || !candidateMembers.Contains(targetMember))
             {
                 return;
             }
 
-            RecordRelease(assignedMember, operation.Value.Syntax.GetLocation());
+            var isNullValue = operation.Value.ConstantValue is { HasValue: true, Value: null, };
+            if (released.Released.Contains(targetMember))
+            {
+                if (!isNullValue)
+                {
+                    released.Released.Remove(targetMember);
+                }
+
+                return;
+            }
+
+            overwrites?.Add((targetMember, operation.Target.Syntax.GetLocation()));
         }
 
         /// <summary>
@@ -787,7 +939,7 @@ internal static class OwnedMemberLifetimeAnalysis
                 return;
             }
 
-            doubleReleases.Add((member, location));
+            doubleReleases?.Add((member, location));
         }
 
         private void SetAlias(ILocalSymbol local, IOperation? value)
@@ -804,194 +956,7 @@ internal static class OwnedMemberLifetimeAnalysis
 
         private ISymbol? ResolveMember(IOperation? value)
         {
-            if (TryGetCurrentInstanceMember(value, ownerType, out var member)
-                && member is not null
-                && candidateMembers.Contains(member))
-            {
-                return member;
-            }
-
-            if (!(LifetimeContractSemantics.GetReferencedLocal(value) is { } local)
-                || !released.MemberAliases.TryGetValue(local, out var aliased))
-            {
-                return null;
-            }
-
-            return aliased;
-        }
-    }
-
-    /// <summary>
-    /// Gets or performs UnconditionalConditionalReleaseCollector.
-    /// </summary>
-    /// <param name="candidateMembers">The candidateMembers.</param>
-    /// <param name="ownerType">The ownerType.</param>
-    /// <param name="contract">The contract.</param>
-    private sealed class UnconditionalConditionalReleaseCollector(
-        HashSet<ISymbol> candidateMembers,
-        INamedTypeSymbol ownerType,
-        DisposableContract contract) : OperationWalker
-    {
-        private readonly Dictionary<ILocalSymbol, ISymbol> _aliases = new(SymbolEqualityComparer.Default);
-
-        /// <summary>
-        /// Gets or performs Released.
-        /// </summary>
-        internal HashSet<ISymbol> Released { get; } = new(SymbolEqualityComparer.Default);
-
-        /// <inheritdoc />
-        public override void VisitVariableDeclarator(IVariableDeclaratorOperation operation)
-        {
-            base.VisitVariableDeclarator(operation);
-            if (operation.Initializer?.Value is not { } value
-                || !TryGetCurrentInstanceMember(value, ownerType, out var member)
-                || member is null
-                || !candidateMembers.Contains(member))
-            {
-                return;
-            }
-
-            _aliases[operation.Symbol] = member;
-        }
-
-        /// <inheritdoc />
-        public override void VisitSimpleAssignment(ISimpleAssignmentOperation operation)
-        {
-            base.VisitSimpleAssignment(operation);
-            if (LifetimeContractSemantics.GetReferencedLocal(operation.Target) is not { } local)
-            {
-                return;
-            }
-
-            if (TryGetCurrentInstanceMember(operation.Value, ownerType, out var member)
-                && member is not null
-                && candidateMembers.Contains(member))
-            {
-                _aliases[local] = member;
-            }
-            else
-            {
-                _aliases.Remove(local);
-            }
-        }
-
-        /// <summary>
-        /// Gets or performs VisitConditionalAccess.
-        /// </summary>
-        /// <param name="operation">The operation.</param>
-        public override void VisitConditionalAccess(IConditionalAccessOperation operation)
-        {
-            base.VisitConditionalAccess(operation);
-            if (operation.WhenNotNull is not IInvocationOperation invocation
-                || !IsReleaseInvocation(invocation.TargetMethod, contract))
-            {
-                return;
-            }
-
-            if ((!TryGetCurrentInstanceMember(operation.Operation, ownerType, out var member) || member is null)
-                && (!(LifetimeContractSemantics.GetReferencedLocal(operation.Operation) is { } local)
-                    || !_aliases.TryGetValue(local, out member)))
-            {
-                return;
-            }
-
-            if (member is null || !candidateMembers.Contains(member))
-            {
-                return;
-            }
-
-            Released.Add(member);
-        }
-    }
-
-    /// <summary>
-    /// Gets or performs OverwriteCollector.
-    /// </summary>
-    /// <param name="candidateMembers">The candidateMembers.</param>
-    /// <param name="ownerType">The ownerType.</param>
-    /// <param name="contract">The contract.</param>
-    private sealed class OverwriteCollector(
-        HashSet<ISymbol> candidateMembers,
-        INamedTypeSymbol ownerType,
-        DisposableContract contract) : OperationWalker
-    {
-        private readonly HashSet<ISymbol> _releasedInMethod = new(SymbolEqualityComparer.Default);
-
-        /// <summary>
-        /// Gets or performs Entries.
-        /// </summary>
-        internal List<(ISymbol Member, Location Location)> Entries { get; } = [];
-
-        /// <summary>
-        /// Gets or performs VisitInvocation.
-        /// </summary>
-        /// <param name="operation">The operation.</param>
-        public override void VisitInvocation(IInvocationOperation operation)
-        {
-            base.VisitInvocation(operation);
-            if (IsReleaseInvocation(operation.TargetMethod, contract)
-                && TryGetCurrentInstanceMember(operation.Instance, ownerType, out var member)
-                && member is not null
-                && candidateMembers.Contains(member))
-            {
-                _releasedInMethod.Add(member);
-            }
-
-            foreach (var arg in GetReleasedArguments(operation))
-            {
-                if (TryGetCurrentInstanceMember(arg.Value, ownerType, out var argMember)
-                    && argMember is not null
-                    && candidateMembers.Contains(argMember))
-                {
-                    _releasedInMethod.Add(argMember);
-                }
-            }
-        }
-
-        /// <summary>
-        /// Gets or performs VisitConditionalAccess.
-        /// </summary>
-        /// <param name="operation">The operation.</param>
-        public override void VisitConditionalAccess(IConditionalAccessOperation operation)
-        {
-            base.VisitConditionalAccess(operation);
-            if (operation.WhenNotNull is not IInvocationOperation invocation
-                || !IsReleaseInvocation(invocation.TargetMethod, contract)
-                || !TryGetCurrentInstanceMember(operation.Operation, ownerType, out var member)
-                || member is null
-                || !candidateMembers.Contains(member))
-            {
-                return;
-            }
-
-            _releasedInMethod.Add(member);
-        }
-
-        /// <summary>
-        /// Gets or performs VisitSimpleAssignment.
-        /// </summary>
-        /// <param name="operation">The operation.</param>
-        public override void VisitSimpleAssignment(ISimpleAssignmentOperation operation)
-        {
-            base.VisitSimpleAssignment(operation);
-            if (!TryGetCurrentInstanceMember(operation.Target, ownerType, out var member)
-                || member is null
-                || !candidateMembers.Contains(member))
-            {
-                return;
-            }
-
-            if (_releasedInMethod.Remove(member))
-            {
-                if (operation.Value.ConstantValue is { HasValue: true, Value: null, })
-                {
-                    _releasedInMethod.Add(member);
-                }
-
-                return;
-            }
-
-            Entries.Add((member, operation.Target.Syntax.GetLocation()));
+            return OwnedMemberLifetimeAnalysis.ResolveMember(value, released, candidateMembers, ownerType);
         }
     }
 

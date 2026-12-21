@@ -322,7 +322,7 @@ internal sealed class LifetimeObject
         }
 
         _state |= other._state;
-        IsUsing |= other.IsUsing;
+        IsUsing &= other.IsUsing;
         PendingAsyncDisposeLocation ??= other.PendingAsyncDisposeLocation;
         IsReleasedByGuaranteedLoop |= other.IsReleasedByGuaranteedLoop;
         foreach (var host in other.BorrowHosts)

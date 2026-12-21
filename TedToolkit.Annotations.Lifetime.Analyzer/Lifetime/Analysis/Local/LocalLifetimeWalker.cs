@@ -8,6 +8,7 @@
 using System.Collections.Immutable;
 
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FlowAnalysis;
 using Microsoft.CodeAnalysis.Operations;
 
@@ -66,6 +67,58 @@ internal sealed class LocalLifetimeWalker(
     {
         base.VisitFlowCapture(operation);
         State.SetCaptureOrigin(operation.Id, operation.Value);
+
+        if (!IsUsingStatementExpression(operation.Syntax)
+            || LifetimeContractSemantics.GetReferencedSymbol(State.Resolve(operation.Value)) is not { } sym
+            || State.GetBoundObjects(sym) is not { Count: > 0, } bound)
+        {
+            return;
+        }
+
+        State.SetCapturedObjects(operation.Id, bound);
+        foreach (var obj in bound)
+        {
+            if (obj.IsBorrowed || obj.IsStaticBorrow)
+            {
+                continue;
+            }
+
+            obj.MarkUsing();
+        }
+    }
+
+    /// <inheritdoc />
+    public override void VisitIsPattern(IIsPatternOperation operation)
+    {
+        base.VisitIsPattern(operation);
+        if (LifetimeControlFlow.GetPatternDeclaredLocal(operation.Pattern) is not { } declaredLocal)
+        {
+            return;
+        }
+
+        if (LifetimeContractSemantics.GetReferencedSymbol(State.Resolve(operation.Value)) is { } sourceSym
+            && State.GetBoundObjects(sourceSym) is { Count: > 0, } bound)
+        {
+            State.Remove(declaredLocal);
+            foreach (var obj in bound)
+            {
+                State.AddBinding(declaredLocal, obj);
+            }
+
+            return;
+        }
+
+        if (!TryCreateFromExpression(
+            declaredLocal,
+            operation.Value,
+            operation.Value.Syntax.GetLocation(),
+            isUsing: false,
+            out var created))
+        {
+            return;
+        }
+
+        State.Set(declaredLocal, created);
     }
 
     /// <summary>
@@ -678,12 +731,12 @@ internal sealed class LocalLifetimeWalker(
             unwrapped = notOp.Operand;
         }
 
-        if (TryGetNullCheckOperand(unwrapped, out var nullOperand, out var trueMeansNull))
+        if (LifetimeControlFlow.TryGetNullCheckOperand(unwrapped, out var nullOperand, out var trueMeansNull))
         {
             var isNullBranch = (negated ? !branchTaken : branchTaken) == trueMeansNull;
-            if (isNullBranch && LifetimeContractSemantics.GetReferencedSymbol(store.Resolve(nullOperand)) is { } nullSym)
+            if (isNullBranch && TryResolveBoundResources(store, nullOperand, out var nullResources, out _))
             {
-                foreach (var nullResource in store.GetBoundObjects(nullSym))
+                foreach (var nullResource in nullResources)
                 {
                     if (!nullResource.IsBorrowed
                         && !nullResource.IsStaticBorrow
@@ -721,55 +774,54 @@ internal sealed class LocalLifetimeWalker(
         }
     }
 
-    private static bool TryGetNullCheckOperand(IOperation? operation, out IOperation operand, out bool trueMeansNull)
+    private static bool IsUsingStatementExpression(SyntaxNode? node)
     {
-        switch (operation)
+        while (node is ParenthesizedExpressionSyntax parenthesized)
         {
-            case IIsNullOperation isNullOp:
-                operand = isNullOp.Operand;
-                trueMeansNull = true;
-                return true;
-
-            case IBinaryOperation { OperatorKind: BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals, } binary:
-                if (binary.RightOperand.ConstantValue is { HasValue: true, Value: null, })
-                {
-                    operand = binary.LeftOperand;
-                    trueMeansNull = binary.OperatorKind == BinaryOperatorKind.Equals;
-                    return true;
-                }
-
-                if (binary.LeftOperand.ConstantValue is { HasValue: true, Value: null, })
-                {
-                    operand = binary.RightOperand;
-                    trueMeansNull = binary.OperatorKind == BinaryOperatorKind.Equals;
-                    return true;
-                }
-
+            node = parenthesized;
+            if (node.Parent is not ParenthesizedExpressionSyntax)
+            {
                 break;
-
-            case IIsPatternOperation isPattern:
-                if (isPattern.Pattern is IConstantPatternOperation { Value.ConstantValue: { HasValue: true, Value: null, }, })
-                {
-                    operand = isPattern.Value;
-                    trueMeansNull = true;
-                    return true;
-                }
-
-                if (isPattern.Pattern is INegatedPatternOperation
-                    {
-                        Pattern: IConstantPatternOperation { Value.ConstantValue: { HasValue: true, Value: null, }, },
-                    })
-                {
-                    operand = isPattern.Value;
-                    trueMeansNull = false;
-                    return true;
-                }
-
-                break;
+            }
         }
 
-        operand = null!;
-        trueMeansNull = false;
+        return node?.Parent is UsingStatementSyntax usingStatement
+            && usingStatement.Expression == node;
+    }
+
+    private static bool TryResolveBoundResources(
+        LifetimeObjectStore store,
+        IOperation? operation,
+        out IReadOnlyList<LifetimeObject> resources,
+        out string? displayName)
+    {
+        var current = operation;
+        while (current is IConversionOperation or IParenthesizedOperation)
+        {
+            current = current is IConversionOperation conversion
+                ? conversion.Operand
+                : ((IParenthesizedOperation)current).Operand;
+        }
+
+        if (current is IFlowCaptureReferenceOperation captureRef
+            && store.TryGetCapturedObjects(captureRef.Id, out var captured)
+            && captured.Count > 0)
+        {
+            resources = captured;
+            displayName = captured[0].Symbol.Name;
+            return true;
+        }
+
+        if (LifetimeContractSemantics.GetReferencedSymbol(store.Resolve(operation)) is { } symbol
+            && store.GetBoundObjects(symbol) is { Count: > 0, } bound)
+        {
+            resources = bound;
+            displayName = symbol.Name;
+            return true;
+        }
+
+        resources = Array.Empty<LifetimeObject>();
+        displayName = null;
         return false;
     }
 
@@ -824,9 +876,8 @@ internal sealed class LocalLifetimeWalker(
             return false;
         }
 
-        var targetSymbol = LifetimeContractSemantics.GetReferencedSymbol(State.Resolve(operation.Instance));
-        var boundResources = targetSymbol is not null ? State.GetBoundObjects(targetSymbol) : Array.Empty<LifetimeObject>();
-        if (targetSymbol is null || boundResources.Count == 0)
+        if (!TryResolveBoundResources(State, operation.Instance, out var boundResources, out var targetName)
+            || targetName is null)
         {
             ReportDirectBorrowedRelease(operation, isCustomRelease);
             return true;
@@ -856,7 +907,7 @@ internal sealed class LocalLifetimeWalker(
                 _diagnostics.ReportRelease(
                     result,
                     operation.Syntax.GetLocation(),
-                    targetSymbol.Name,
+                    targetName,
                     resource.CreationLocation);
             }
 
@@ -1542,7 +1593,7 @@ internal sealed class LocalLifetimeWalker(
                     var createdMulti = State.Create(
                         target,
                         value.Syntax.GetLocation(),
-                        isUsing: !wasBound && State.IsUsingLocal(target),
+                        isUsing: State.IsUsingLocal(target),
                         isBorrowed: false,
                         isStaticBorrow: false,
                         isFromAnnotatedOrBuiltIn: anyAnnotated);
@@ -1592,7 +1643,7 @@ internal sealed class LocalLifetimeWalker(
             target,
             value,
             value.Syntax.GetLocation(),
-            isUsing: !hadOldResource && State.IsUsingLocal(target),
+            isUsing: State.IsUsingLocal(target),
             out var created))
         {
             State.Set(target, created);

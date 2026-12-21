@@ -975,4 +975,88 @@ internal sealed class AffineOwnershipTests
         await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(1);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL008")).IsEqualTo(1);
     }
+
+    /// <summary>
+    /// Verifies pattern-matching alias tracking and branch-scoped <c>using (var)</c> statements.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_handle_pattern_matching_aliases_and_branch_scoped_using_statements()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+
+            public sealed class C
+            {
+                public void ValidEmptyPattern(bool cond)
+                {
+                    MemoryStream? ms = cond ? new MemoryStream() : null;
+                    if (ms is { } s)
+                    {
+                        s.Dispose();
+                    }
+                }
+
+                public void ValidTypePattern(bool cond)
+                {
+                    MemoryStream? ms = cond ? new MemoryStream() : null;
+                    if (ms is MemoryStream s)
+                    {
+                        s.Dispose();
+                    }
+                }
+
+                public void ValidBranchUsingAndElseDispose(bool flag)
+                {
+                    var ms = new MemoryStream();
+                    if (flag)
+                    {
+                        using (ms)
+                        {
+                            ms.WriteByte(1);
+                        }
+                    }
+                    else
+                    {
+                        ms.Dispose();
+                    }
+                }
+
+                public void LeakConditionalUsingOnly(bool flag)
+                {
+                    var ms = new MemoryStream();
+                    if (flag)
+                    {
+                        using (ms)
+                        {
+                            ms.WriteByte(1);
+                        }
+                    }
+                }
+
+                public void LeakDowncastPattern(bool cond)
+                {
+                    Stream? s = cond ? new MemoryStream() : null;
+                    if (s is MemoryStream ms)
+                    {
+                        ms.Dispose();
+                    }
+                }
+
+                public void LeakPatternNotDisposed(bool cond)
+                {
+                    MemoryStream? ms = cond ? new MemoryStream() : null;
+                    if (ms is { } s)
+                    {
+                        s.WriteByte(1);
+                    }
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(3);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(3);
+    }
 }

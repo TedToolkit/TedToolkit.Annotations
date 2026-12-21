@@ -362,4 +362,148 @@ internal sealed class OwnedMemberTests
         var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
         await Assert.That(diagnostics).IsEmpty();
     }
+
+    /// <summary>
+    /// Verifies null-guard member release, pattern-matching member release, conditional <c>?.Dispose()</c> leaks,
+    /// and conditional release before overwrite (<c>TAL013</c> and <c>TAL006</c>).
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_handle_member_null_guards_patterns_conditional_dispose_and_conditional_overwrite()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using System.Threading.Tasks;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class AsyncOnly : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public sealed class NullableAsyncIfOwner : IAsyncDisposable
+            {
+                [Owned] private AsyncOnly? _res = new();
+
+                public async ValueTask DisposeAsync()
+                {
+                    if (_res is not null)
+                    {
+                        await _res.DisposeAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+
+            public sealed class EarlyReturnNullGuardOwner : IAsyncDisposable
+            {
+                [Owned] private AsyncOnly? _res = new();
+
+                public async ValueTask DisposeAsync()
+                {
+                    if (_res is null)
+                    {
+                        return;
+                    }
+
+                    await _res.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+
+            public class DisposeBoolNullCheckOwner : IDisposable
+            {
+                [Owned] private MemoryStream? _s = new();
+
+                protected virtual void Dispose(bool disposing)
+                {
+                    if (disposing)
+                    {
+                        if (_s != null)
+                        {
+                            _s.Dispose();
+                        }
+                    }
+                }
+
+                public void Dispose() => Dispose(true);
+            }
+
+            public sealed class PatternMemberDisposeOwner : IDisposable
+            {
+                [Owned] private MemoryStream? _s = new();
+
+                public void Dispose()
+                {
+                    if (_s is { } s)
+                    {
+                        s.Dispose();
+                    }
+                }
+            }
+
+            public sealed class TypePatternMemberDisposeOwner : IDisposable
+            {
+                [Owned] private MemoryStream? _s = new();
+
+                public void Dispose()
+                {
+                    if (_s is MemoryStream s)
+                    {
+                        s.Dispose();
+                    }
+                }
+            }
+
+            public sealed class ConditionalCondAccessDisposeOwner : IDisposable
+            {
+                private readonly bool _flag;
+                [Owned] private MemoryStream? _s = new();
+
+                public ConditionalCondAccessDisposeOwner(bool flag) => _flag = flag;
+
+                public void Dispose()
+                {
+                    if (_flag)
+                    {
+                        _s?.Dispose();
+                    }
+                }
+            }
+
+            public sealed class DowncastPatternDisposeOwner : IDisposable
+            {
+                [Owned] private Stream? _s = new MemoryStream();
+
+                public void Dispose()
+                {
+                    if (_s is MemoryStream s)
+                    {
+                        s.Dispose();
+                    }
+                }
+            }
+
+            public sealed class ConditionalReleaseThenOverwriteOwner : IDisposable
+            {
+                [Owned] private MemoryStream _s = new();
+
+                public void Replace(bool cond)
+                {
+                    if (cond)
+                    {
+                        _s.Dispose();
+                    }
+
+                    _s = new MemoryStream();
+                }
+
+                public void Dispose() => _s.Dispose();
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(3);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL013")).IsEqualTo(2);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL006")).IsEqualTo(1);
+    }
 }

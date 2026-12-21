@@ -638,14 +638,6 @@ internal static class LocalLifetimeAnalysis
                 case IVariableDeclaratorOperation declarator:
                     Locals.Add(declarator.Symbol);
                     break;
-
-                case ILocalReferenceOperation localRef:
-                    Locals.Add(localRef.Local);
-                    break;
-
-                case IParameterReferenceOperation paramRef:
-                    Locals.Add(paramRef.Parameter);
-                    break;
             }
         }
     }

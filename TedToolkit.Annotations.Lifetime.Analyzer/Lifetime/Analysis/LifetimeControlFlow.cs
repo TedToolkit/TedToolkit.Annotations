@@ -206,4 +206,125 @@ internal static class LifetimeControlFlow
         result = isEquals ? equal : !equal;
         return true;
     }
+
+    /// <summary>
+    /// Extracts the tested operand from a null-check expression and indicates whether <see langword="true"/> means null.
+    /// </summary>
+    /// <param name="operation">The condition operation.</param>
+    /// <param name="operand">The tested operand when matched.</param>
+    /// <param name="trueMeansNull">Whether a true branch indicates the operand is null.</param>
+    /// <returns><see langword="true"/> if <paramref name="operation"/> is a recognized null check.</returns>
+    internal static bool TryGetNullCheckOperand(IOperation? operation, out IOperation operand, out bool trueMeansNull)
+    {
+        var negated = false;
+        while (operation is IUnaryOperation { OperatorKind: UnaryOperatorKind.Not, } notOp)
+        {
+            negated = !negated;
+            operation = notOp.Operand;
+        }
+
+        switch (operation)
+        {
+            case IIsNullOperation isNullOp:
+                operand = isNullOp.Operand;
+                trueMeansNull = !negated;
+                return true;
+
+            case IBinaryOperation { OperatorKind: BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals, } binary:
+                if (binary.RightOperand.ConstantValue is { HasValue: true, Value: null, })
+                {
+                    operand = binary.LeftOperand;
+                    trueMeansNull = (binary.OperatorKind == BinaryOperatorKind.Equals) ^ negated;
+                    return true;
+                }
+
+                if (binary.LeftOperand.ConstantValue is { HasValue: true, Value: null, })
+                {
+                    operand = binary.RightOperand;
+                    trueMeansNull = (binary.OperatorKind == BinaryOperatorKind.Equals) ^ negated;
+                    return true;
+                }
+
+                break;
+
+            case IIsPatternOperation isPattern:
+                if (isPattern.Pattern is IConstantPatternOperation { Value.ConstantValue: { HasValue: true, Value: null, }, })
+                {
+                    operand = isPattern.Value;
+                    trueMeansNull = !negated;
+                    return true;
+                }
+
+                if (isPattern.Pattern is INegatedPatternOperation
+                    {
+                        Pattern: IConstantPatternOperation { Value.ConstantValue: { HasValue: true, Value: null, }, },
+                    })
+                {
+                    operand = isPattern.Value;
+                    trueMeansNull = negated;
+                    return true;
+                }
+
+                if (isPattern.Pattern is IRecursivePatternOperation recursivePattern
+                    && recursivePattern.PropertySubpatterns.IsEmpty
+                    && recursivePattern.DeconstructionSubpatterns.IsEmpty
+                    && IsNullCheckEquivalentType(recursivePattern.InputType, recursivePattern.MatchedType))
+                {
+                    operand = isPattern.Value;
+                    trueMeansNull = negated;
+                    return true;
+                }
+
+                if (isPattern.Pattern is IDeclarationPatternOperation declarationPattern
+                    && IsNullCheckEquivalentType(declarationPattern.InputType, declarationPattern.MatchedType))
+                {
+                    operand = isPattern.Value;
+                    trueMeansNull = negated;
+                    return true;
+                }
+
+                break;
+        }
+
+        operand = null!;
+        trueMeansNull = false;
+        return false;
+    }
+
+    /// <summary>
+    /// Gets the local variable declared by a declaration or recursive pattern, if any.
+    /// </summary>
+    /// <param name="pattern">The pattern operation.</param>
+    /// <returns>The declared local symbol, or <see langword="null"/>.</returns>
+    internal static ILocalSymbol? GetPatternDeclaredLocal(IPatternOperation pattern)
+    {
+        return pattern switch
+        {
+            IDeclarationPatternOperation declarationPattern => declarationPattern.DeclaredSymbol as ILocalSymbol,
+            IRecursivePatternOperation recursivePattern => recursivePattern.DeclaredSymbol as ILocalSymbol,
+            _ => null,
+        };
+    }
+
+    private static bool IsNullCheckEquivalentType(ITypeSymbol? inputType, ITypeSymbol? matchedType)
+    {
+        if (inputType is null || matchedType is null)
+        {
+            return false;
+        }
+
+        if (matchedType.SpecialType == SpecialType.System_Object)
+        {
+            return true;
+        }
+
+        if (inputType is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T, TypeArguments.Length: 1, } n)
+        {
+            inputType = n.TypeArguments[0];
+        }
+
+        return SymbolEqualityComparer.Default.Equals(
+            inputType.WithNullableAnnotation(NullableAnnotation.None),
+            matchedType.WithNullableAnnotation(NullableAnnotation.None));
+    }
 }

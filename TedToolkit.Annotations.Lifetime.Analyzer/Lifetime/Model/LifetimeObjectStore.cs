@@ -25,6 +25,8 @@ internal sealed class LifetimeObjectStore
 
     private readonly Dictionary<CaptureId, List<IOperation>> _captureOrigins = [];
 
+    private readonly Dictionary<CaptureId, List<int>> _capturedObjectIdentities = [];
+
     private readonly Dictionary<ILocalSymbol, LifetimeObject> _asyncDisposeResults = new(SymbolEqualityComparer.Default);
 
     private readonly IdentityProvider _identities;
@@ -330,6 +332,45 @@ internal sealed class LifetimeObjectStore
     }
 
     /// <summary>
+    /// Associates a flow-capture ID with the concrete <see cref="LifetimeObject"/> instances captured at a <c>using</c> statement.
+    /// </summary>
+    /// <param name="captureId">The flow-capture identifier.</param>
+    /// <param name="objects">The captured lifetime objects.</param>
+    internal void SetCapturedObjects(in CaptureId captureId, IReadOnlyList<LifetimeObject> objects)
+    {
+        _capturedObjectIdentities[captureId] = [.. objects.Select(o => o.Identity),];
+    }
+
+    /// <summary>
+    /// Gets the concrete <see cref="LifetimeObject"/> instances captured by a <c>using</c> flow capture, if any.
+    /// </summary>
+    /// <param name="captureId">The flow-capture identifier.</param>
+    /// <param name="objects">The resolved lifetime objects.</param>
+    /// <returns><see langword="true"/> if captured objects were found.</returns>
+    internal bool TryGetCapturedObjects(in CaptureId captureId, out List<LifetimeObject> objects)
+    {
+        if (_capturedObjectIdentities.TryGetValue(captureId, out var identities))
+        {
+            objects = [];
+            foreach (var identity in identities)
+            {
+                if (_allObjects.TryGetValue(identity, out var obj))
+                {
+                    objects.Add(obj);
+                }
+            }
+
+            if (objects.Count > 0)
+            {
+                return true;
+            }
+        }
+
+        objects = null!;
+        return false;
+    }
+
+    /// <summary>
     /// Gets or performs GetUniqueObjects.
     /// </summary>
     /// <returns>The result.</returns>
@@ -370,6 +411,11 @@ internal sealed class LifetimeObjectStore
             clone._captureOrigins.Add(pair.Key, [.. pair.Value,]);
         }
 
+        foreach (var pair in _capturedObjectIdentities)
+        {
+            clone._capturedObjectIdentities.Add(pair.Key, [.. pair.Value,]);
+        }
+
         foreach (var pair in _asyncDisposeResults)
         {
             clone._asyncDisposeResults.Add(pair.Key, clone._allObjects[pair.Value.Identity]);
@@ -388,6 +434,7 @@ internal sealed class LifetimeObjectStore
         if (_objects.Count != other._objects.Count
             || _allObjects.Count != other._allObjects.Count
             || _captureOrigins.Count != other._captureOrigins.Count
+            || _capturedObjectIdentities.Count != other._capturedObjectIdentities.Count
             || _asyncDisposeResults.Count != other._asyncDisposeResults.Count)
         {
             return false;
@@ -410,6 +457,10 @@ internal sealed class LifetimeObjectStore
                 other._captureOrigins.TryGetValue(pair.Key, out var otherOrigins)
                 && pair.Value.Count == otherOrigins.Count
                 && pair.Value.SequenceEqual(otherOrigins))
+            && _capturedObjectIdentities.All(pair =>
+                other._capturedObjectIdentities.TryGetValue(pair.Key, out var otherIds)
+                && pair.Value.Count == otherIds.Count
+                && pair.Value.SequenceEqual(otherIds))
             && _asyncDisposeResults.All(pair =>
                 other._asyncDisposeResults.TryGetValue(pair.Key, out var otherResource)
                 && pair.Value.Identity == otherResource.Identity);
@@ -424,6 +475,7 @@ internal sealed class LifetimeObjectStore
         _objects.Clear();
         _allObjects.Clear();
         _captureOrigins.Clear();
+        _capturedObjectIdentities.Clear();
         _asyncDisposeResults.Clear();
         foreach (var pair in source._allObjects)
         {
@@ -438,6 +490,11 @@ internal sealed class LifetimeObjectStore
         foreach (var pair in source._captureOrigins)
         {
             _captureOrigins.Add(pair.Key, [.. pair.Value,]);
+        }
+
+        foreach (var pair in source._capturedObjectIdentities)
+        {
+            _capturedObjectIdentities.Add(pair.Key, [.. pair.Value,]);
         }
 
         foreach (var pair in source._asyncDisposeResults)
@@ -506,6 +563,24 @@ internal sealed class LifetimeObjectStore
             else
             {
                 merged._captureOrigins[pair.Key] = [.. pair.Value,];
+            }
+        }
+
+        foreach (var pair in second._capturedObjectIdentities)
+        {
+            if (merged._capturedObjectIdentities.TryGetValue(pair.Key, out var existingIds))
+            {
+                foreach (var id in pair.Value)
+                {
+                    if (!existingIds.Contains(id))
+                    {
+                        existingIds.Add(id);
+                    }
+                }
+            }
+            else
+            {
+                merged._capturedObjectIdentities[pair.Key] = [.. pair.Value,];
             }
         }
 

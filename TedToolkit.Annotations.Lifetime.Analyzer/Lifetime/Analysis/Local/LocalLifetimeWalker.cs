@@ -149,6 +149,15 @@ internal sealed class LocalLifetimeWalker(
 
         if (State.TryResolveLifetimeObject(operation.Initializer.Value, out var aliased))
         {
+            if (ShouldReportFor(aliased))
+            {
+                _diagnostics.ReportUse(
+                    aliased.Use(),
+                    operation.Initializer.Value.Syntax.GetLocation(),
+                    aliased.Symbol.Name,
+                    aliased.CreationLocation);
+            }
+
             State.Set(operation.Symbol, aliased);
             return;
         }
@@ -175,6 +184,12 @@ internal sealed class LocalLifetimeWalker(
         base.VisitSimpleAssignment(operation);
 
         CheckMemberOwnershipTransfer(operation);
+
+        if (operation.Target is IDiscardOperation)
+        {
+            CheckDiscardedResourceCreation(operation.Value);
+            return;
+        }
 
         var target = LifetimeContractSemantics.GetReferencedSymbol(operation.Target);
         if (target is null)
@@ -210,6 +225,15 @@ internal sealed class LocalLifetimeWalker(
 
         if (State.TryResolveLifetimeObject(operation.Value, out var aliased))
         {
+            if (ShouldReportFor(aliased))
+            {
+                _diagnostics.ReportUse(
+                    aliased.Use(),
+                    operation.Value.Syntax.GetLocation(),
+                    aliased.Symbol.Name,
+                    aliased.CreationLocation);
+            }
+
             if (State.TryGet(target, out var replaced) && !ReferenceEquals(replaced, aliased))
             {
                 ReportOverwrite(replaced, operation, operation.Target.Syntax.GetLocation());
@@ -237,6 +261,16 @@ internal sealed class LocalLifetimeWalker(
         {
             State.Remove(target);
         }
+    }
+
+    /// <summary>
+    /// Visits an expression statement and flags discarded or unassigned owned resource creations.
+    /// </summary>
+    /// <param name="operation">The expression statement operation.</param>
+    public override void VisitExpressionStatement(IExpressionStatementOperation operation)
+    {
+        base.VisitExpressionStatement(operation);
+        CheckDiscardedResourceCreation(operation.Operation);
     }
 
     /// <summary>
@@ -396,6 +430,50 @@ internal sealed class LocalLifetimeWalker(
 
         if (!State.TryResolveLifetimeObject(returnedValue, out var resource))
         {
+            var multiResolved = new List<LifetimeObject>();
+            State.CollectResolvedLifetimeObjects(returnedValue, multiResolved);
+            if (multiResolved.Count > 1)
+            {
+                foreach (var candidate in multiResolved)
+                {
+                    if (!ShouldReportFor(candidate))
+                    {
+                        continue;
+                    }
+
+                    if (candidate.IsBorrowed && !candidate.IsStaticBorrow)
+                    {
+                        var localHost = candidate.BorrowHosts.FirstOrDefault(h => h.HostIsLocal);
+                        if (localHost.HostSymbol is not null)
+                        {
+                            _diagnostics.ReportBorrowViolation(
+                                returnLocation,
+                                candidate.Symbol.Name,
+                                localHost.HostSymbol.Name,
+                                localHost.BorrowLocation);
+                        }
+                    }
+                    else if (candidate.IsUsing)
+                    {
+                        _diagnostics.ReportReturn(
+                            LifetimeTransitionResultType.USING_MANAGED,
+                            returnLocation,
+                            candidate.Symbol.Name,
+                            candidate.CreationLocation);
+                    }
+                    else if (candidate.HasReleasedState && !candidate.HasMovedState)
+                    {
+                        _diagnostics.ReportReturn(
+                            LifetimeTransitionResultType.RELEASED,
+                            returnLocation,
+                            candidate.Symbol.Name,
+                            candidate.CreationLocation);
+                    }
+                }
+
+                return;
+            }
+
             if (owningMethod is not null
                 && TryCreateFromExpression(owningMethod, returnedValue, returnLocation, isUsing: false, out var tempResource)
                 && tempResource.IsBorrowed
@@ -941,9 +1019,89 @@ internal sealed class LocalLifetimeWalker(
                 }
 
                 break;
+
+            case IFlowCaptureReferenceOperation captureRef:
+                var origins = State.GetCaptureOrigins(captureRef.Id);
+                if (origins.Count > 1)
+                {
+                    var anyOwned = false;
+                    var anyAnnotated = false;
+                    foreach (var origin in origins)
+                    {
+                        if (TryInspectOwnedCreation(origin, out var isOriginAnnotated))
+                        {
+                            anyOwned = true;
+                            anyAnnotated |= isOriginAnnotated;
+                        }
+                    }
+
+                    if (anyOwned)
+                    {
+                        created = State.Create(
+                            targetSymbol,
+                            creationLocation,
+                            isUsing,
+                            isBorrowed: false,
+                            isStaticBorrow: false,
+                            isFromAnnotatedOrBuiltIn: anyAnnotated);
+                        return true;
+                    }
+                }
+
+                break;
         }
 
         created = null!;
+        return false;
+    }
+
+    private void CheckDiscardedResourceCreation(IOperation expression)
+    {
+        switch (State.Resolve(expression))
+        {
+            case IObjectCreationOperation creation when creation.Type is not null
+                && contract.IsDisposable(creation.Type)
+                && !BuiltInContracts.IsExemptDisposableType(creation.Type):
+                if (mode != LifetimeAnalysisMode.AnnotatedOnly)
+                {
+                    _diagnostics.ReportUnreleasedLocation(creation.Syntax.GetLocation(), creation.Type.Name);
+                }
+
+                break;
+
+            case IInvocationOperation invocation when LifetimeContractSemantics.IsReturnOwned(invocation.TargetMethod, contract):
+                if (mode != LifetimeAnalysisMode.AnnotatedOnly
+                    || LifetimeContractSemantics.HasOwnedAttribute(invocation.TargetMethod)
+                    || BuiltInContracts.IsBuiltInRentMethod(invocation.TargetMethod))
+                {
+                    _diagnostics.ReportUnreleasedLocation(invocation.Syntax.GetLocation(), invocation.TargetMethod.Name);
+                }
+
+                break;
+        }
+    }
+
+    private bool TryInspectOwnedCreation(IOperation origin, out bool isAnnotated)
+    {
+        var resolved = State.Resolve(origin);
+        if (resolved is IObjectCreationOperation creation
+            && creation.Type is not null
+            && contract.IsDisposable(creation.Type)
+            && !BuiltInContracts.IsExemptDisposableType(creation.Type))
+        {
+            isAnnotated = false;
+            return true;
+        }
+
+        if (resolved is IInvocationOperation invocation
+            && LifetimeContractSemantics.IsReturnOwned(invocation.TargetMethod, contract))
+        {
+            isAnnotated = LifetimeContractSemantics.HasOwnedAttribute(invocation.TargetMethod)
+                || BuiltInContracts.IsBuiltInRentMethod(invocation.TargetMethod);
+            return true;
+        }
+
+        isAnnotated = false;
         return false;
     }
 
@@ -1005,7 +1163,13 @@ internal sealed class LocalLifetimeWalker(
 
     private void RegisterAsyncDisposeResult(ILocalSymbol local, IOperation? initializer)
     {
-        if (initializer is not IInvocationOperation invocation
+        var current = State.Resolve(initializer);
+        while (current is IInvocationOperation { TargetMethod.Name: "ConfigureAwait" or "AsTask" or "Preserve", Instance: { } inner, })
+        {
+            current = State.Resolve(inner);
+        }
+
+        if (current is not IInvocationOperation invocation
             || !contract.IsAsynchronousRelease(invocation.TargetMethod)
             || !(LifetimeContractSemantics.GetReferencedSymbol(invocation.Instance) is { } instanceSym)
             || !State.TryGet(instanceSym, out var resource))
@@ -1045,13 +1209,11 @@ internal sealed class LocalLifetimeWalker(
                 case IReturnOperation:
                     return true;
 
-                case IInvocationOperation { TargetMethod
-                    .Name: "ConfigureAwait" or "AsTask" or "Preserve" or "GetAwaiter" or "GetResult" or "Wait", }:
-                    continue;
+                case IInvocationOperation { TargetMethod.Name: "GetResult" or "Wait", }:
+                    return true;
 
-                case IVariableDeclaratorOperation:
-                case ISimpleAssignmentOperation:
-                    return true; // Tracked via _asyncDisposeResults
+                case IInvocationOperation { TargetMethod.Name: "ConfigureAwait" or "AsTask" or "Preserve" or "GetAwaiter", }:
+                    continue;
 
                 default:
                     return false;

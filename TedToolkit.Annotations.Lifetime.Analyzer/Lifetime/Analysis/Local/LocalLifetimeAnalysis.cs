@@ -60,30 +60,92 @@ internal static class LocalLifetimeAnalysis
 
         var localFunctionReleases = LocalFunctionReleaseAnalysis.Analyze(graph, contract, cancellationToken);
         var guaranteedReleaseSymbols = CollectGuaranteedReleaseSymbols(graph, contract);
+        var usingLocals = CollectUsingLocals(root);
 
         AnalyzeGraph(
             graph,
             contract,
             mode,
             reportDiagnostic,
-            CollectUsingLocals(root),
+            usingLocals,
             localFunctionReleases,
             owningMethod,
             guaranteedReleaseSymbols,
             cancellationToken);
 
-        foreach (var localFunction in graph.LocalFunctions)
+        AnalyzeNestedGraphs(
+            graph,
+            contract,
+            mode,
+            reportDiagnostic,
+            usingLocals,
+            localFunctionReleases,
+            cancellationToken);
+    }
+
+    private static void AnalyzeNestedGraphs(
+        ControlFlowGraph parentGraph,
+        DisposableContract contract,
+        LifetimeAnalysisMode mode,
+        Action<Diagnostic> reportDiagnostic,
+        HashSet<ILocalSymbol> usingLocals,
+        IReadOnlyDictionary<IMethodSymbol, HashSet<ILocalSymbol>> localFunctionReleases,
+        CancellationToken cancellationToken)
+    {
+        foreach (var localFunction in parentGraph.LocalFunctions)
         {
-            var localFunctionGraph = graph.GetLocalFunctionControlFlowGraph(localFunction, cancellationToken);
+            var localFunctionGraph = parentGraph.GetLocalFunctionControlFlowGraph(localFunction, cancellationToken);
             AnalyzeGraph(
                 localFunctionGraph,
                 contract,
                 mode,
                 reportDiagnostic,
-                [],
+                usingLocals,
                 localFunctionReleases,
                 localFunction,
                 new(SymbolEqualityComparer.Default),
+                cancellationToken);
+            AnalyzeNestedGraphs(
+                localFunctionGraph,
+                contract,
+                mode,
+                reportDiagnostic,
+                usingLocals,
+                localFunctionReleases,
+                cancellationToken);
+        }
+
+        var anonCollector = new FlowAnonymousFunctionCollector();
+        foreach (var block in parentGraph.Blocks)
+        {
+            foreach (var operation in block.Operations)
+            {
+                anonCollector.Visit(operation);
+            }
+
+            anonCollector.Visit(block.BranchValue);
+        }
+
+        foreach (var flowAnon in anonCollector.Functions)
+        {
+            var anonGraph = parentGraph.GetAnonymousFunctionControlFlowGraph(flowAnon, cancellationToken);
+            AnalyzeGraph(
+                anonGraph,
+                contract,
+                mode,
+                reportDiagnostic,
+                usingLocals,
+                localFunctionReleases,
+                flowAnon.Symbol,
+                new(SymbolEqualityComparer.Default),
+                cancellationToken);
+            AnalyzeNestedGraphs(
+                anonGraph,
+                contract,
+                mode,
+                reportDiagnostic,
+                usingLocals,
+                localFunctionReleases,
                 cancellationToken);
         }
     }
@@ -270,6 +332,9 @@ internal static class LocalLifetimeAnalysis
             return store;
         }
 
+        var isPrimaryConstructor = owningMethod.MethodKind == MethodKind.Constructor
+            && owningMethod.DeclaringSyntaxReferences.Any(r => r.GetSyntax() is TypeDeclarationSyntax);
+
         foreach (var parameter in owningMethod.Parameters)
         {
             if (parameter.RefKind == RefKind.Out)
@@ -286,6 +351,11 @@ internal static class LocalLifetimeAnalysis
             // [Owned] delegate parameters express escaping callbacks (checked at call sites), not disposable obligations inside the callee.
             if (parameter.Type.TypeKind != TypeKind.Delegate && LifetimeContractSemantics.IsTransferredInput(parameter))
             {
+                if (isPrimaryConstructor)
+                {
+                    continue;
+                }
+
                 var location = parameter.Locations.FirstOrDefault() ?? Location.None;
                 var obj = store.Create(
                     parameter,
@@ -451,6 +521,23 @@ internal static class LocalLifetimeAnalysis
             }
 
             Released.Add(sym);
+        }
+    }
+
+    private sealed class FlowAnonymousFunctionCollector : OperationWalker
+    {
+        private readonly HashSet<IMethodSymbol> _seen = new(SymbolEqualityComparer.Default);
+
+        internal List<IFlowAnonymousFunctionOperation> Functions { get; } = [];
+
+        public override void VisitFlowAnonymousFunction(IFlowAnonymousFunctionOperation operation)
+        {
+            if (_seen.Add(operation.Symbol))
+            {
+                Functions.Add(operation);
+            }
+
+            base.VisitFlowAnonymousFunction(operation);
         }
     }
 }

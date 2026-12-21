@@ -161,6 +161,16 @@ internal sealed class LifetimeDiagnosticReporter(Action<Diagnostic> reportDiagno
     }
 
     /// <summary>
+    /// Reports an unreleased temporary or discarded resource at <paramref name="location"/>.
+    /// </summary>
+    /// <param name="location">The creation location.</param>
+    /// <param name="name">The type or factory name.</param>
+    internal void ReportUnreleasedLocation(Location location, string name)
+    {
+        Report(LifetimeDiagnostics.UnreleasedResource, location, null, name);
+    }
+
+    /// <summary>
     /// Gets or performs ReportUnobservedAsyncDispose.
     /// </summary>
     /// <param name="resource">The resource.</param>

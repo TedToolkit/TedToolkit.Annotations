@@ -317,4 +317,105 @@ internal sealed class AffineOwnershipTests
         await Assert.That(diagnostics.Any(d => d.Id == "TAL004")).IsTrue();
         await Assert.That(diagnostics.Any(d => d.Id == "TAL007")).IsFalse();
     }
+
+    /// <summary>
+    /// Verifies lambda CFG analysis, local-function <c>using</c>, stored unobserved <c>DisposeAsync()</c>,
+    /// discarded creations, multi-branch conditional captures, and aliasing dead resources.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_detect_lambda_discards_local_using_stored_async_conditional_and_dead_alias()
+    {
+        const string source = """
+            using System;
+            using System.Buffers;
+            using System.IO;
+            using System.Threading.Tasks;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class Sink
+            {
+                public void Take([Owned] MemoryStream s) => s.Dispose();
+            }
+
+            public sealed class C
+            {
+                public void LambdaViolations()
+                {
+                    Action leak = () => { var s = new MemoryStream(); };
+                    Action dbl = () =>
+                    {
+                        var s = new MemoryStream();
+                        s.Dispose();
+                        s.Dispose();
+                    };
+                    leak();
+                    dbl();
+                }
+
+                public void LocalFunctionUsing(Sink sink)
+                {
+                    MemoryStream Bad()
+                    {
+                        using var s = new MemoryStream();
+                        sink.Take(s);
+                        return s;
+                    }
+
+                    _ = Bad();
+                }
+
+                public async Task StoredAsyncDispose()
+                {
+                    var unobserved = new MemoryStream();
+                    var vt = unobserved.DisposeAsync();
+
+                    var observed = new MemoryStream();
+                    var vt2 = observed.DisposeAsync().ConfigureAwait(false);
+                    await vt2;
+                    _ = vt;
+                }
+
+                public void DiscardedCreations()
+                {
+                    new MemoryStream();
+                    _ = new MemoryStream();
+                    ArrayPool<byte>.Shared.Rent(16);
+                    _ = Task.Run(() => { });
+                }
+
+                public MemoryStream ConditionalFlows(bool flag)
+                {
+                    var condLeak = flag ? new MemoryStream() : new MemoryStream();
+                    _ = condLeak.Length;
+
+                    using var a = new MemoryStream();
+                    using var b = new MemoryStream();
+                    return flag ? a : b;
+                }
+
+                public void AliasDead(Sink sink)
+                {
+                    var s1 = new MemoryStream();
+                    s1.Dispose();
+                    var alias1 = s1;
+                    _ = alias1;
+
+                    var s2 = new MemoryStream();
+                    sink.Take(s2);
+                    var alias2 = s2;
+                    _ = alias2;
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(6);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL001")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL011")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL005")).IsEqualTo(3);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL007")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL002")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL003")).IsEqualTo(1);
+    }
 }

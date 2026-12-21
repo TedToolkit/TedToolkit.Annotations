@@ -181,7 +181,8 @@ public sealed class LifetimeCodeFixProvider : CodeFixProvider
             return;
         }
 
-        var releaseMethod = FindTargetReleaseMethod(typeDecl, semanticModel, contract, context.CancellationToken);
+        var isAsyncOnly = !contract.IsSynchronouslyDisposable(memberType) && contract.IsAsynchronouslyDisposable(memberType);
+        var releaseMethod = FindTargetReleaseMethod(typeDecl, semanticModel, contract, isAsyncOnly, context.CancellationToken);
         if (releaseMethod?.Body is null)
         {
             return;
@@ -194,7 +195,7 @@ public sealed class LifetimeCodeFixProvider : CodeFixProvider
                     context.Document,
                     releaseMethod,
                     memberSymbol.Name,
-                    !contract.IsSynchronouslyDisposable(memberType) && contract.IsAsynchronouslyDisposable(memberType),
+                    isAsyncOnly,
                     cancellationToken),
                 equivalenceKey: nameof(LifetimeCodeFixProvider) + "_DisposeMember"),
             diagnostic);
@@ -274,8 +275,10 @@ public sealed class LifetimeCodeFixProvider : CodeFixProvider
         TypeDeclarationSyntax typeDecl,
         SemanticModel semanticModel,
         DisposableContract contract,
+        bool isAsyncOnly,
         CancellationToken cancellationToken)
     {
+        MethodDeclarationSyntax? fallback = null;
         foreach (var methodDecl in typeDecl.Members.OfType<MethodDeclarationSyntax>())
         {
             if (methodDecl.Body is null)
@@ -289,6 +292,26 @@ public sealed class LifetimeCodeFixProvider : CodeFixProvider
                 continue;
             }
 
+            if (isAsyncOnly)
+            {
+                var isAsyncCapable = contract.IsAsynchronousRelease(symbol)
+                    || contract.IsDisposeAsyncCoreMethod(symbol)
+                    || (LifetimeContractSemantics.IsReleaseMethod(symbol)
+                        && methodDecl.Modifiers.Any(SyntaxKind.AsyncKeyword));
+                if (!isAsyncCapable)
+                {
+                    continue;
+                }
+
+                if (methodDecl.Modifiers.Any(SyntaxKind.AsyncKeyword))
+                {
+                    return methodDecl;
+                }
+
+                fallback ??= methodDecl;
+                continue;
+            }
+
             if (contract.IsSynchronousRelease(symbol)
                 || contract.IsAsynchronousRelease(symbol)
                 || DisposableContract.IsDisposeBoolMethod(symbol)
@@ -299,7 +322,7 @@ public sealed class LifetimeCodeFixProvider : CodeFixProvider
             }
         }
 
-        return null;
+        return fallback;
     }
 
     private static bool IsInsideAsyncFunction(SyntaxNode node)

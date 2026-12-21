@@ -130,4 +130,40 @@ internal sealed class LifetimeCodeFixTests
         var (_, actions) = await LifetimeAnalyzerTestHelper.GetCodeFixActionsAsync(rentSource, "TAL004").ConfigureAwait(false);
         await Assert.That(actions).IsEmpty();
     }
+
+    /// <summary>
+    /// Verifies <c>TAL013</c> inserts async disposal into <c>DisposeAsync</c> for async-only fields even when <c>Dispose</c> exists.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_prefer_async_release_method_for_TAL013_async_only_field()
+    {
+        const string source = """
+            using System;
+            using System.Threading.Tasks;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class AsyncOnly : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public sealed class DualOwner : IDisposable, IAsyncDisposable
+            {
+                [Owned]
+                private readonly AsyncOnly _res = new();
+
+                public void Dispose()
+                {
+                }
+
+                public async ValueTask DisposeAsync()
+                {
+                }
+            }
+            """;
+
+        var fixedCode = await LifetimeAnalyzerTestHelper.ApplyCodeFixAsync(source, "TAL013").ConfigureAwait(false);
+        await Assert.That(fixedCode).Contains("await _res.DisposeAsync().ConfigureAwait(false);");
+    }
 }

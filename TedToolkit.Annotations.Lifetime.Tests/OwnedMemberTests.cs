@@ -236,4 +236,48 @@ internal sealed class OwnedMemberTests
         await Assert.That(annotatedOnly.Count).IsEqualTo(1);
         await Assert.That(annotatedOnly[0].Id).IsEqualTo("TAL012");
     }
+
+    /// <summary>
+    /// Verifies primary-constructor <c>[Owned]</c> captured parameters are checked at the type level.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_check_primary_constructor_owned_parameters()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class MissingDispose([Owned] MemoryStream ms)
+            {
+                public long Length => ms.Length;
+            }
+
+            public sealed class UnreleasedPrimary([Owned] MemoryStream ms) : IDisposable
+            {
+                public long Length => ms.Length;
+                public void Dispose() { }
+            }
+
+            public sealed class DisposedPrimary([Owned] MemoryStream ms) : IDisposable
+            {
+                public long Length => ms.Length;
+                public void Dispose() => ms.Dispose();
+            }
+
+            public sealed class TransferredPrimary([Owned] MemoryStream ms) : IDisposable
+            {
+                [Owned]
+                private readonly MemoryStream _ms = ms;
+
+                public void Dispose() => _ms.Dispose();
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(2);
+        await Assert.That(diagnostics.Any(d => d.Id == "TAL012")).IsTrue();
+        await Assert.That(diagnostics.Any(d => d.Id == "TAL013")).IsTrue();
+    }
 }

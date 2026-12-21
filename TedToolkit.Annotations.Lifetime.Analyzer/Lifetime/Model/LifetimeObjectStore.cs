@@ -23,7 +23,7 @@ internal sealed class LifetimeObjectStore
 
     private readonly Dictionary<int, LifetimeObject> _allObjects = [];
 
-    private readonly Dictionary<CaptureId, IOperation> _captureOrigins = [];
+    private readonly Dictionary<CaptureId, List<IOperation>> _captureOrigins = [];
 
     private readonly Dictionary<ILocalSymbol, LifetimeObject> _asyncDisposeResults = new(SymbolEqualityComparer.Default);
 
@@ -175,7 +175,50 @@ internal sealed class LifetimeObjectStore
     /// <param name="operation">The operation.</param>
     internal void SetCaptureOrigin(in CaptureId id, IOperation operation)
     {
-        _captureOrigins[id] = Resolve(operation) ?? operation;
+        _captureOrigins[id] = [Resolve(operation) ?? operation,];
+    }
+
+    /// <summary>
+    /// Gets the recorded origin expressions for a flow capture identifier.
+    /// </summary>
+    /// <param name="id">The capture identifier.</param>
+    /// <returns>The origin operations.</returns>
+    internal IReadOnlyList<IOperation> GetCaptureOrigins(in CaptureId id)
+    {
+        return _captureOrigins.TryGetValue(id, out var origins) ? origins : Array.Empty<IOperation>();
+    }
+
+    /// <summary>
+    /// Collects all tracked <see cref="LifetimeObject"/> instances reachable through <paramref name="operation"/>,
+    /// including across multi-branch flow captures.
+    /// </summary>
+    /// <param name="operation">The operation to inspect.</param>
+    /// <param name="results">The list receiving distinct resolved lifetime objects.</param>
+    internal void CollectResolvedLifetimeObjects(IOperation? operation, List<LifetimeObject> results)
+    {
+        while (operation is IConversionOperation or IParenthesizedOperation)
+        {
+            operation = operation is IConversionOperation conv ? conv.Operand : ((IParenthesizedOperation)operation).Operand;
+        }
+
+        if (operation is not IFlowCaptureReferenceOperation captureRef
+            || !_captureOrigins.TryGetValue(captureRef.Id, out var origins))
+        {
+            var symbol = LifetimeContractSemantics.GetReferencedSymbol(operation);
+            if (symbol is not null
+                && _objects.TryGetValue(symbol, out var obj)
+                && !results.Any(existing => existing.Identity == obj.Identity))
+            {
+                results.Add(obj);
+            }
+
+            return;
+        }
+
+        foreach (var origin in origins)
+        {
+            CollectResolvedLifetimeObjects(origin, results);
+        }
     }
 
     /// <summary>
@@ -229,8 +272,9 @@ internal sealed class LifetimeObjectStore
     {
         return operation switch
         {
-            IFlowCaptureReferenceOperation captureReference when _captureOrigins.TryGetValue(captureReference.Id, out var origin) =>
-                Resolve(origin),
+            IFlowCaptureReferenceOperation captureReference
+                when _captureOrigins.TryGetValue(captureReference.Id, out var origins) && origins.Count == 1 =>
+                Resolve(origins[0]),
             IConversionOperation conversion => Resolve(conversion.Operand),
             IParenthesizedOperation parenthesized => Resolve(parenthesized.Operand),
             _ => operation,
@@ -275,7 +319,7 @@ internal sealed class LifetimeObjectStore
 
         foreach (var pair in _captureOrigins)
         {
-            clone._captureOrigins.Add(pair.Key, pair.Value);
+            clone._captureOrigins.Add(pair.Key, [.. pair.Value,]);
         }
 
         foreach (var pair in _asyncDisposeResults)
@@ -314,8 +358,9 @@ internal sealed class LifetimeObjectStore
             other._allObjects.TryGetValue(pair.Key, out var otherResource)
             && pair.Value.HasSameState(otherResource))
             && _captureOrigins.All(pair =>
-                other._captureOrigins.TryGetValue(pair.Key, out var otherOrigin)
-                && ReferenceEquals(pair.Value, otherOrigin))
+                other._captureOrigins.TryGetValue(pair.Key, out var otherOrigins)
+                && pair.Value.Count == otherOrigins.Count
+                && pair.Value.SequenceEqual(otherOrigins))
             && _asyncDisposeResults.All(pair =>
                 other._asyncDisposeResults.TryGetValue(pair.Key, out var otherResource)
                 && pair.Value.Identity == otherResource.Identity);
@@ -343,7 +388,7 @@ internal sealed class LifetimeObjectStore
 
         foreach (var pair in source._captureOrigins)
         {
-            _captureOrigins.Add(pair.Key, pair.Value);
+            _captureOrigins.Add(pair.Key, [.. pair.Value,]);
         }
 
         foreach (var pair in source._asyncDisposeResults)
@@ -394,15 +439,24 @@ internal sealed class LifetimeObjectStore
 
         foreach (var pair in second._captureOrigins)
         {
-            if (first._captureOrigins.TryGetValue(pair.Key, out var firstOrigin)
-                && (ReferenceEquals(firstOrigin, pair.Value)
-                    || ReferencesSameLifetimeObject(first, firstOrigin, second, pair.Value)))
+            if (first._captureOrigins.TryGetValue(pair.Key, out var firstOrigins))
             {
-                merged._captureOrigins[pair.Key] = pair.Value;
+                var combined = new List<IOperation>(firstOrigins);
+                foreach (var secondOp in pair.Value)
+                {
+                    if (!combined.Any(existing =>
+                        ReferenceEquals(existing, secondOp)
+                        || ReferencesSameLifetimeObject(first, existing, second, secondOp)))
+                    {
+                        combined.Add(secondOp);
+                    }
+                }
+
+                merged._captureOrigins[pair.Key] = combined;
             }
             else
             {
-                merged._captureOrigins.Remove(pair.Key);
+                merged._captureOrigins[pair.Key] = [.. pair.Value,];
             }
         }
 

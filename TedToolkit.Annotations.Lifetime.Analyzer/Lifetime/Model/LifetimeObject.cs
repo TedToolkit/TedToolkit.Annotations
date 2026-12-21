@@ -120,6 +120,17 @@ internal sealed class LifetimeObject
     internal List<(int HostIdentity, ISymbol HostSymbol, bool HostIsLocal, Location BorrowLocation)> BorrowHosts { get; } = [];
 
     /// <summary>
+    /// Gets a value indicating whether the resource is currently in the owned state.
+    /// </summary>
+    internal bool HasOwnedState
+    {
+        get
+        {
+            return (_state & LifetimeObjectStateType.OWNED) != 0;
+        }
+    }
+
+    /// <summary>
     /// Gets or performs HasReleasedState.
     /// </summary>
     internal bool HasReleasedState

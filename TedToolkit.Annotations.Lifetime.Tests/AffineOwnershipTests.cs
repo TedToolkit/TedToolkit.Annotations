@@ -531,4 +531,253 @@ internal sealed class AffineOwnershipTests
         await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(1);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL011")).IsEqualTo(2);
     }
+
+    /// <summary>
+    /// Verifies <c>[Owned] ref</c> callee contract enforcement and <c>using (s)</c> reassignment leak detection.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_enforce_owned_ref_callee_contract_and_using_reassignment_leak()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using System.Threading.Tasks;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class C
+            {
+                public void MaybeSwap([Owned] ref MemoryStream s, bool replace)
+                {
+                    if (!replace)
+                    {
+                        return;
+                    }
+
+                    s.Dispose();
+                    s = new MemoryStream();
+                }
+
+                public void BadSwapOverwrite([Owned] ref MemoryStream s)
+                {
+                    s = new MemoryStream();
+                }
+
+                public void BadSwapOverwriteThenDispose([Owned] ref MemoryStream s)
+                {
+                    s = new MemoryStream();
+                    s.Dispose();
+                }
+
+                public void BadSwapDisposeWithoutReassign([Owned] ref MemoryStream s)
+                {
+                    s.Dispose();
+                }
+
+                public void UsingStatementReassignmentLeak()
+                {
+                    var s = new MemoryStream();
+                    using (s)
+                    {
+                        s = new MemoryStream();
+                    }
+                }
+
+                public void ReuseVariableAfterUsingStatement()
+                {
+                    var s = new MemoryStream();
+                    using (s)
+                    {
+                    }
+
+                    s = new MemoryStream();
+                    s.Dispose();
+                }
+
+                public async Task AwaitUsingStatementPostScopeUse()
+                {
+                    var s = new MemoryStream();
+                    await using (s)
+                    {
+                    }
+
+                    s.WriteByte(1);
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(6);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL006")).IsEqualTo(2);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL005")).IsEqualTo(2);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL002")).IsEqualTo(1);
+    }
+
+    /// <summary>
+    /// Verifies <c>throw</c>-path resource leak detection while allowing <c>using</c>, <c>try/finally</c>, and <c>try/catch</c>.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_detect_throw_path_leaks_while_allowing_using_try_finally_and_catch()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+
+            public sealed class C
+            {
+                public void ThrowLeak(bool bad)
+                {
+                    var ms = new MemoryStream();
+                    if (bad)
+                    {
+                        throw new InvalidOperationException();
+                    }
+
+                    ms.Dispose();
+                }
+
+                public void ThrowSafeUsing(bool bad)
+                {
+                    using var ms = new MemoryStream();
+                    if (bad)
+                    {
+                        throw new InvalidOperationException();
+                    }
+                }
+
+                public void ThrowSafeTryFinally(bool bad)
+                {
+                    var ms = new MemoryStream();
+                    try
+                    {
+                        if (bad)
+                        {
+                            throw new InvalidOperationException();
+                        }
+                    }
+                    finally
+                    {
+                        ms.Dispose();
+                    }
+                }
+
+                public void ThrowBeforeCreate(bool bad)
+                {
+                    if (bad)
+                    {
+                        throw new InvalidOperationException();
+                    }
+
+                    var ms = new MemoryStream();
+                    ms.Dispose();
+                }
+
+                public void ThrowSafeTryCatch(bool bad)
+                {
+                    var ms = new MemoryStream();
+                    try
+                    {
+                        if (bad)
+                        {
+                            throw new InvalidOperationException();
+                        }
+
+                        ms.Dispose();
+                    }
+                    catch
+                    {
+                        ms.Dispose();
+                        throw;
+                    }
+                }
+
+                public void ThrowWithOuterDisposedBeforeThrowInsideUsing(bool bad)
+                {
+                    var outer = new MemoryStream();
+                    using (var inner = new MemoryStream())
+                    {
+                        if (bad)
+                        {
+                            outer.Dispose();
+                            throw new InvalidOperationException();
+                        }
+                    }
+
+                    outer.Dispose();
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(1);
+    }
+
+    /// <summary>
+    /// Verifies tuple returns and deconstruction assignments track owned and borrowed resources.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_track_tuple_returns_and_deconstruction_assignments()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class View { }
+
+            public sealed class Host : IDisposable
+            {
+                [return: Borrow] public View GetView() => new();
+                public void Dispose() { }
+            }
+
+            public sealed class C
+            {
+                public (MemoryStream Stream, int Count) ReturnTupleValid()
+                {
+                    var ms = new MemoryStream();
+                    return (ms, 42);
+                }
+
+                public (MemoryStream Stream, int Count) ReturnTupleUsing()
+                {
+                    using var ms = new MemoryStream();
+                    return (ms, 42);
+                }
+
+                public (View View, int Count) ReturnTupleLocalBorrow()
+                {
+                    using var h = new Host();
+                    return (h.GetView(), 42);
+                }
+
+                public void DeconstructionLeakAndDiscard()
+                {
+                    var (a, b) = (new MemoryStream(), new MemoryStream());
+                    a.Dispose();
+                    var (c, _) = (new MemoryStream(), new MemoryStream());
+                    c.Dispose();
+                }
+
+                public void DeconstructionValidAndOverwrite()
+                {
+                    var (a, b) = (new MemoryStream(), new MemoryStream());
+                    (a, b) = (new MemoryStream(), new MemoryStream());
+                    a.Dispose();
+                    b.Dispose();
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(6);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(2);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL005")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL006")).IsEqualTo(2);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL009")).IsEqualTo(1);
+    }
 }

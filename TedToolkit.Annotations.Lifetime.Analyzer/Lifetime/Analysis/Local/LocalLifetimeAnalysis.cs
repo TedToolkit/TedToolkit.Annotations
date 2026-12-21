@@ -212,6 +212,18 @@ internal static class LocalLifetimeAnalysis
             cancellationToken,
             ApplyTryEdge);
 
+        var reportedLeaks = new HashSet<Location>();
+        void ReportUnique(Diagnostic diagnostic)
+        {
+            if (diagnostic.Id == LifetimeDiagnostics.UNRELEASED_RESOURCE_ID
+                && !reportedLeaks.Add(diagnostic.Location))
+            {
+                return;
+            }
+
+            reportDiagnostic(diagnostic);
+        }
+
         foreach (var block in graph.Blocks)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -226,7 +238,7 @@ internal static class LocalLifetimeAnalysis
                 var exitWalker = new LocalLifetimeWalker(
                     contract,
                     mode,
-                    reportDiagnostic,
+                    ReportUnique,
                     input.Clone(),
                     liveness,
                     localFunctionReleases,
@@ -237,18 +249,157 @@ internal static class LocalLifetimeAnalysis
                 continue;
             }
 
-            ProcessBlock(
+            var output = ProcessBlock(
                 block,
                 input,
                 contract,
                 mode,
-                reportDiagnostic,
+                ReportUnique,
                 liveness,
                 localFunctionReleases,
                 owningMethod,
                 graph,
                 cancellationToken);
+
+            if (block.FallThroughSuccessor?.Semantics == ControlFlowBranchSemantics.Throw
+                && !IsInsideTryWithCatch(block))
+            {
+                var throwState = output.Clone();
+                foreach (var finallyRegion in GetEnclosingFinallyRegions(block))
+                {
+                    throwState = ExecuteFinallyRegion(
+                        graph,
+                        successors,
+                        finallyRegion,
+                        throwState,
+                        contract,
+                        mode,
+                        liveness,
+                        localFunctionReleases,
+                        owningMethod,
+                        cancellationToken);
+                }
+
+                var throwWalker = new LocalLifetimeWalker(
+                    contract,
+                    mode,
+                    ReportUnique,
+                    throwState,
+                    liveness,
+                    localFunctionReleases,
+                    owningMethod,
+                    graph,
+                    cancellationToken);
+                throwWalker.ReportEndOfScope();
+            }
         }
+    }
+
+    private static IEnumerable<ControlFlowRegion> GetEnclosingFinallyRegions(BasicBlock block)
+    {
+        for (var region = block.EnclosingRegion; region is not null; region = region.EnclosingRegion)
+        {
+            if (region.Kind == ControlFlowRegionKind.Try
+                && region.EnclosingRegion is { Kind: ControlFlowRegionKind.TryAndFinally, } tryFinally)
+            {
+                foreach (var nested in tryFinally.NestedRegions)
+                {
+                    if (nested.Kind == ControlFlowRegionKind.Finally)
+                    {
+                        yield return nested;
+                    }
+                }
+            }
+        }
+    }
+
+    private static bool IsInsideTryWithCatch(BasicBlock block)
+    {
+        for (var region = block.EnclosingRegion; region is not null; region = region.EnclosingRegion)
+        {
+            if (region.Kind == ControlFlowRegionKind.Try
+                && region.EnclosingRegion?.Kind == ControlFlowRegionKind.TryAndCatch)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static LifetimeObjectStore ExecuteFinallyRegion(
+        ControlFlowGraph graph,
+        HashSet<int>[] successors,
+        ControlFlowRegion region,
+        LifetimeObjectStore entryState,
+        DisposableContract contract,
+        LifetimeAnalysisMode mode,
+        NllBorrowLiveness liveness,
+        IReadOnlyDictionary<IMethodSymbol, HashSet<ILocalSymbol>> localFunctionReleases,
+        IMethodSymbol? owningMethod,
+        CancellationToken cancellationToken)
+    {
+        var regionInputs = new Dictionary<int, LifetimeObjectStore>() { [region.FirstBlockOrdinal] = entryState, };
+        var pending = new Queue<int>();
+        pending.Enqueue(region.FirstBlockOrdinal);
+
+        while (pending.Count > 0)
+        {
+            var ordinal = pending.Dequeue();
+            var block = graph.Blocks[ordinal];
+            var output = ProcessBlock(
+                block,
+                regionInputs[ordinal],
+                contract,
+                mode,
+                _ => { },
+                liveness,
+                localFunctionReleases,
+                owningMethod,
+                graph,
+                cancellationToken);
+
+            foreach (var succ in successors[ordinal])
+            {
+                if (succ < region.FirstBlockOrdinal || succ > region.LastBlockOrdinal)
+                {
+                    continue;
+                }
+
+                var edgeOutput = ApplyTryEdge(block, succ, output);
+                if (!regionInputs.TryGetValue(succ, out var existing))
+                {
+                    regionInputs[succ] = edgeOutput.Clone();
+                    pending.Enqueue(succ);
+                }
+                else
+                {
+                    var merged = LifetimeObjectStore.Merge(existing, edgeOutput);
+                    if (!existing.HasSameState(merged))
+                    {
+                        regionInputs[succ] = merged;
+                        pending.Enqueue(succ);
+                    }
+                }
+            }
+        }
+
+        if (!regionInputs.TryGetValue(region.LastBlockOrdinal, out var lastInput))
+        {
+            return entryState;
+        }
+
+        return ProcessBlock(
+            graph.Blocks[region.LastBlockOrdinal],
+            lastInput,
+            contract,
+            mode,
+            _ => { },
+            liveness,
+            localFunctionReleases,
+            owningMethod,
+            graph,
+            cancellationToken);
     }
 
     private static LifetimeObjectStore ProcessBlock(
@@ -363,7 +514,8 @@ internal static class LocalLifetimeAnalysis
                     isUsing: usingLocals.Contains(parameter),
                     isBorrowed: false,
                     isStaticBorrow: false,
-                    isFromAnnotatedOrBuiltIn: true);
+                    isFromAnnotatedOrBuiltIn: true,
+                    requiresRelease: parameter.RefKind != RefKind.Ref);
                 store.Set(parameter, obj);
                 continue;
             }

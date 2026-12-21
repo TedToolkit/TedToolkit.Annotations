@@ -1059,4 +1059,42 @@ internal sealed class AffineOwnershipTests
         await Assert.That(diagnostics.Count).IsEqualTo(3);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(3);
     }
+
+    /// <summary>
+    /// Verifies parenthesized <c>using ((ms))</c> statements mark the captured resource as using-managed.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_enforce_parenthesized_using_statement_expression()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+
+            public sealed class C
+            {
+                public MemoryStream ReturnParenthesizedUsing()
+                {
+                    var ms = new MemoryStream();
+                    using ((ms))
+                    {
+                        return ms;
+                    }
+                }
+
+                public void ValidParenthesizedUsing()
+                {
+                    var ms = new MemoryStream();
+                    using ((ms))
+                    {
+                        ms.WriteByte(1);
+                    }
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(1);
+        await Assert.That(diagnostics[0].Id).IsEqualTo("TAL005");
+    }
 }

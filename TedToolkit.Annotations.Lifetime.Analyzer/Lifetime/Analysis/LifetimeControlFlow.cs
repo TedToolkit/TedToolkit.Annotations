@@ -56,20 +56,36 @@ internal static class LifetimeControlFlow
     /// </summary>
     /// <param name="graph">The graph.</param>
     /// <param name="assumedTrueParameter">The assumedTrueParameter.</param>
+    /// <param name="tryEvaluateBranch">Optional predicate evaluating constant-like branch guards.</param>
     /// <returns>The result.</returns>
-    internal static HashSet<int>[] BuildSuccessors(ControlFlowGraph graph, IParameterSymbol? assumedTrueParameter = null)
+    internal static HashSet<int>[] BuildSuccessors(
+        ControlFlowGraph graph,
+        IParameterSymbol? assumedTrueParameter = null,
+        Func<IOperation?, bool?>? tryEvaluateBranch = null)
     {
         var successors = Enumerable.Range(0, graph.Blocks.Length).Select(_ => new HashSet<int>()).ToArray();
         foreach (var block in graph.Blocks)
         {
-            if (assumedTrueParameter is not null
-                && block.ConditionalSuccessor is not null
-                && TryEvaluateAssumingTrue(block.BranchValue, assumedTrueParameter, out var branchValue))
+            if (block.ConditionalSuccessor is not null)
             {
-                var takeConditional = (block.ConditionKind == ControlFlowConditionKind.WhenTrue && branchValue)
-                    || (block.ConditionKind == ControlFlowConditionKind.WhenFalse && !branchValue);
-                AddBranch(takeConditional ? block.ConditionalSuccessor : block.FallThroughSuccessor, successors);
-                continue;
+                bool? evaluated = null;
+                if (assumedTrueParameter is not null
+                    && TryEvaluateAssumingTrue(block.BranchValue, assumedTrueParameter, out var assumedValue))
+                {
+                    evaluated = assumedValue;
+                }
+                else if (tryEvaluateBranch is not null)
+                {
+                    evaluated = tryEvaluateBranch(block.BranchValue);
+                }
+
+                if (evaluated is { } branchValue)
+                {
+                    var takeConditional = (block.ConditionKind == ControlFlowConditionKind.WhenTrue && branchValue)
+                        || (block.ConditionKind == ControlFlowConditionKind.WhenFalse && !branchValue);
+                    AddBranch(takeConditional ? block.ConditionalSuccessor : block.FallThroughSuccessor, successors);
+                    continue;
+                }
             }
 
             AddBranch(block.FallThroughSuccessor, successors);

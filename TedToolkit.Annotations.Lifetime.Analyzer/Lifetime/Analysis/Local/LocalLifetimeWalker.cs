@@ -776,13 +776,9 @@ internal sealed class LocalLifetimeWalker(
 
     private static bool IsUsingStatementExpression(SyntaxNode? node)
     {
-        while (node is ParenthesizedExpressionSyntax parenthesized)
+        while (node?.Parent is ParenthesizedExpressionSyntax parenthesized)
         {
             node = parenthesized;
-            if (node.Parent is not ParenthesizedExpressionSyntax)
-            {
-                break;
-            }
         }
 
         return node?.Parent is UsingStatementSyntax usingStatement

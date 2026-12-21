@@ -506,4 +506,141 @@ internal sealed class OwnedMemberTests
         await Assert.That(diagnostics.Count(d => d.Id == "TAL013")).IsEqualTo(2);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL006")).IsEqualTo(1);
     }
+
+    /// <summary>
+    /// Verifies canonical idempotent <c>Dispose()</c> guards and <c>record</c> primary constructor <c>[Owned]</c> parameters.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_support_idempotent_dispose_guards_and_record_primary_owned_parameters()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using System.Threading;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class GuardedBoolEarlyReturn : IDisposable
+            {
+                private bool _disposed;
+                [Owned] private MemoryStream _s = new();
+
+                public void Dispose()
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    _disposed = true;
+                    _s.Dispose();
+                }
+            }
+
+            public sealed class GuardedBoolBlock : IDisposable
+            {
+                private bool _disposed;
+                [Owned] private MemoryStream _s = new();
+
+                public void Dispose()
+                {
+                    if (!_disposed)
+                    {
+                        _disposed = true;
+                        _s.Dispose();
+                    }
+                }
+            }
+
+            public sealed class GuardedInterlockedExchange : IDisposable
+            {
+                private int _disposed;
+                [Owned] private MemoryStream _s = new();
+
+                public void Dispose()
+                {
+                    if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                    {
+                        return;
+                    }
+
+                    _s.Dispose();
+                }
+            }
+
+            public sealed class GuardedInterlockedCompareExchange : IDisposable
+            {
+                private int _disposed;
+                [Owned] private MemoryStream _s = new();
+
+                public void Dispose()
+                {
+                    if (Interlocked.CompareExchange(ref _disposed, 1, 0) == 0)
+                    {
+                        _s.Dispose();
+                    }
+                }
+            }
+
+            public class GuardedDisposeBool : IDisposable
+            {
+                private bool _disposed;
+                [Owned] private MemoryStream _s = new();
+
+                protected virtual void Dispose(bool disposing)
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    _disposed = true;
+                    if (disposing)
+                    {
+                        _s.Dispose();
+                    }
+                }
+
+                public void Dispose() => Dispose(true);
+            }
+
+            public sealed record RecordOwner([Owned] MemoryStream Stream) : IDisposable
+            {
+                public void Dispose() => Stream.Dispose();
+            }
+
+            public record struct RecordStructOwner([Owned] MemoryStream Stream) : IDisposable
+            {
+                public void Dispose() => Stream.Dispose();
+            }
+
+            public sealed class GuardedButForgotDispose : IDisposable
+            {
+                private bool _disposed;
+                [Owned] private MemoryStream _s = new();
+
+                public void Dispose()
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    _disposed = true;
+                }
+            }
+
+            public sealed record LeakyRecordOwner([Owned] MemoryStream Stream);
+
+            public sealed record ForgotDisposeRecordOwner([Owned] MemoryStream Stream) : IDisposable
+            {
+                public void Dispose() { }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(3);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL013")).IsEqualTo(2);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL012")).IsEqualTo(1);
+    }
 }

@@ -104,6 +104,26 @@ internal static class LifetimeAnalyzerTestHelper
     /// <returns>The result.</returns>
     internal static async Task<string> ApplyCodeFixAsync(string source, string diagnosticId)
     {
+        var (documentId, actions) = await GetCodeFixActionsAsync(source, diagnosticId).ConfigureAwait(false);
+        await Assert.That(actions).IsNotEmpty();
+
+        var operations = await actions[0].GetOperationsAsync(CancellationToken.None).ConfigureAwait(false);
+        var applyOp = operations.OfType<ApplyChangesOperation>().Single();
+        var updatedDoc = applyOp.ChangedSolution.GetDocument(documentId)!;
+        var updatedText = await updatedDoc.GetTextAsync().ConfigureAwait(false);
+        return updatedText.ToString();
+    }
+
+    /// <summary>
+    /// Registers code fixes for the first diagnostic matching <paramref name="diagnosticId"/>.
+    /// </summary>
+    /// <param name="source">The source code.</param>
+    /// <param name="diagnosticId">The target diagnostic identifier.</param>
+    /// <returns>The document identifier and registered code actions.</returns>
+    internal static async Task<(DocumentId DocumentId, List<CodeAction> Actions)> GetCodeFixActionsAsync(
+        string source,
+        string diagnosticId)
+    {
         using var workspace = new AdhocWorkspace();
         var projectId = ProjectId.CreateNewId();
         var documentId = DocumentId.CreateNewId(projectId);
@@ -131,13 +151,7 @@ internal static class LifetimeAnalyzerTestHelper
             CancellationToken.None);
 
         await provider.RegisterCodeFixesAsync(context).ConfigureAwait(false);
-        await Assert.That(actions).IsNotEmpty();
-
-        var operations = await actions[0].GetOperationsAsync(CancellationToken.None).ConfigureAwait(false);
-        var applyOp = operations.OfType<ApplyChangesOperation>().Single();
-        var updatedDoc = applyOp.ChangedSolution.GetDocument(documentId)!;
-        var updatedText = await updatedDoc.GetTextAsync().ConfigureAwait(false);
-        return updatedText.ToString();
+        return (documentId, actions);
     }
 
     private static AnalyzerOptions CreateAnalyzerOptions(string? mode, bool usePerFileConfig = false)

@@ -107,7 +107,13 @@ internal sealed class LocalLifetimeWalker(
 
         foreach (var resource in usingResources)
         {
-            CheckHostBorrowsBeforeMutation(resource, operation, operation.Syntax.GetLocation());
+            BorrowLifetimeBinder.CheckHostBorrowsBeforeMutation(
+                resource,
+                operation,
+                operation.Syntax.GetLocation(),
+                State,
+                liveness,
+                _diagnostics);
             resource.Release(allowUsingScopeExit: true);
         }
     }
@@ -188,7 +194,13 @@ internal sealed class LocalLifetimeWalker(
             if (State.TryResolveLifetimeObject(operation.Value, out var outVal)
                 && ShouldReportFor(outVal, isAnnotatedBoundary: true))
             {
-                CheckHostBorrowsBeforeMutation(outVal, operation, operation.Value.Syntax.GetLocation());
+                BorrowLifetimeBinder.CheckHostBorrowsBeforeMutation(
+                    outVal,
+                    operation,
+                    operation.Value.Syntax.GetLocation(),
+                    State,
+                    liveness,
+                    _diagnostics);
                 var moveResult = outVal.Move();
                 _diagnostics.ReportMove(moveResult, operation.Value.Syntax.GetLocation(), outVal.Symbol.Name, outVal.CreationLocation);
             }
@@ -290,7 +302,7 @@ internal sealed class LocalLifetimeWalker(
             return;
         }
 
-        CheckEscapingCallbackArgument(operation.HandlerValue, isAnnotatedBoundary: true);
+        CallbackEscapeChecker.Check(operation.HandlerValue, State, graph, mode, isAnnotatedBoundary: true, _diagnostics);
     }
 
     /// <summary>
@@ -428,7 +440,13 @@ internal sealed class LocalLifetimeWalker(
             return;
         }
 
-        CheckHostBorrowsBeforeMutation(resource, returnedValue, returnLocation);
+        BorrowLifetimeBinder.CheckHostBorrowsBeforeMutation(
+            resource,
+            returnedValue,
+            returnLocation,
+            State,
+            liveness,
+            _diagnostics);
 
         if (resource.IsUsing)
         {
@@ -550,7 +568,13 @@ internal sealed class LocalLifetimeWalker(
             return true;
         }
 
-        CheckHostBorrowsBeforeMutation(resource, operation, operation.Syntax.GetLocation());
+        BorrowLifetimeBinder.CheckHostBorrowsBeforeMutation(
+            resource,
+            operation,
+            operation.Syntax.GetLocation(),
+            State,
+            liveness,
+            _diagnostics);
 
         var result = resource.Release(allowUsingScopeExit: operation.IsImplicit);
         if (!operation.IsImplicit)
@@ -596,10 +620,14 @@ internal sealed class LocalLifetimeWalker(
             // Escaping callback check (TAL010)
             if (LifetimeContractSemantics.IsEscapingDelegateParameter(param))
             {
-                CheckEscapingCallbackArgument(
+                CallbackEscapeChecker.Check(
                     argument.Value,
+                    State,
+                    graph,
+                    mode,
                     isAnnotatedBoundary: LifetimeContractSemantics.HasOwnedAttribute(param)
-                        || BuiltInContracts.IsBuiltInEscapingDelegateParameter(param));
+                        || BuiltInContracts.IsBuiltInEscapingDelegateParameter(param),
+                    _diagnostics);
             }
 
             // [Release] parameter check (e.g. ArrayPool.Return(arr) or DisposeAndClear(ref s))
@@ -646,7 +674,13 @@ internal sealed class LocalLifetimeWalker(
             return;
         }
 
-        CheckHostBorrowsBeforeMutation(resource, callSite, argumentValue.Syntax.GetLocation());
+        BorrowLifetimeBinder.CheckHostBorrowsBeforeMutation(
+            resource,
+            callSite,
+            argumentValue.Syntax.GetLocation(),
+            State,
+            liveness,
+            _diagnostics);
 
         var result = isReleaseSink ? resource.Release() : resource.Move();
         if (isReleaseSink)
@@ -690,14 +724,15 @@ internal sealed class LocalLifetimeWalker(
 
             if (LifetimeContractSemantics.TryGetBorrowSpec(param, out var borrowSpec))
             {
-                var borrow = CreateBorrowObject(
+                var borrow = BorrowLifetimeBinder.CreateBorrowObject(
                     targetSymbol,
                     argument.Value.Syntax.GetLocation(),
                     param,
                     borrowSpec,
                     targetMethod,
                     arguments,
-                    instance: null);
+                    instance: null,
+                    State);
                 State.Set(targetSymbol, borrow);
                 continue;
             }
@@ -745,7 +780,13 @@ internal sealed class LocalLifetimeWalker(
             return;
         }
 
-        CheckHostBorrowsBeforeMutation(resource, operation, operation.Value.Syntax.GetLocation());
+        BorrowLifetimeBinder.CheckHostBorrowsBeforeMutation(
+            resource,
+            operation,
+            operation.Value.Syntax.GetLocation(),
+            State,
+            liveness,
+            _diagnostics);
         var result = resource.Move();
         _diagnostics.ReportMove(result, operation.Value.Syntax.GetLocation(), symbol.Name, resource.CreationLocation);
     }
@@ -761,7 +802,7 @@ internal sealed class LocalLifetimeWalker(
         {
             case IObjectCreationOperation creation when creation.Constructor is not null:
                 // Check leaveOpen == true wrapper borrow
-                if (TryCreateLeaveOpenBorrow(targetSymbol, creation, creationLocation, out created))
+                if (BorrowLifetimeBinder.TryCreateLeaveOpenBorrow(targetSymbol, creation, creationLocation, State, out created))
                 {
                     return true;
                 }
@@ -771,7 +812,7 @@ internal sealed class LocalLifetimeWalker(
                 {
                     var isDisposableWrapper = contract.IsDisposable(creation.Type!)
                         && !BuiltInContracts.IsExemptDisposableType(creation.Type);
-                    created = CreateBorrowObject(
+                    created = BorrowLifetimeBinder.CreateBorrowObject(
                         targetSymbol,
                         creationLocation,
                         creation.Constructor,
@@ -779,6 +820,7 @@ internal sealed class LocalLifetimeWalker(
                         creation.Constructor,
                         creation.Arguments,
                         instance: null,
+                        State,
                         isOwnedWrapper: isDisposableWrapper);
                     return true;
                 }
@@ -794,14 +836,15 @@ internal sealed class LocalLifetimeWalker(
             case IInvocationOperation invocation:
                 if (LifetimeContractSemantics.TryGetBorrowSpec(invocation.TargetMethod, out var returnBorrow))
                 {
-                    created = CreateBorrowObject(
+                    created = BorrowLifetimeBinder.CreateBorrowObject(
                         targetSymbol,
                         creationLocation,
                         invocation.TargetMethod,
                         returnBorrow,
                         invocation.TargetMethod,
                         invocation.Arguments,
-                        invocation.Instance);
+                        invocation.Instance,
+                        State);
                     return true;
                 }
 
@@ -824,27 +867,29 @@ internal sealed class LocalLifetimeWalker(
             case IPropertyReferenceOperation propRef:
                 if (LifetimeContractSemantics.TryGetBorrowSpec(propRef.Property, out var propBorrow))
                 {
-                    created = CreateBorrowObject(
+                    created = BorrowLifetimeBinder.CreateBorrowObject(
                         targetSymbol,
                         creationLocation,
                         propRef.Property,
                         propBorrow,
                         propRef.Property.GetMethod,
                         [],
-                        propRef.Instance);
+                        propRef.Instance,
+                        State);
                     return true;
                 }
 
                 if (contract.IsDisposable(propRef.Property.Type) && !BuiltInContracts.IsExemptDisposableType(propRef.Property.Type))
                 {
-                    created = CreateBorrowObject(
+                    created = BorrowLifetimeBinder.CreateBorrowObject(
                         targetSymbol,
                         creationLocation,
                         propRef.Property,
                         new LifetimeContractSemantics.BorrowSpec([]),
                         propRef.Property.GetMethod,
                         [],
-                        propRef.Instance);
+                        propRef.Instance,
+                        State);
                     return true;
                 }
 
@@ -853,14 +898,15 @@ internal sealed class LocalLifetimeWalker(
             case IFieldReferenceOperation fieldRef:
                 if (LifetimeContractSemantics.TryGetBorrowSpec(fieldRef.Field, out var fieldBorrow))
                 {
-                    created = CreateBorrowObject(
+                    created = BorrowLifetimeBinder.CreateBorrowObject(
                         targetSymbol,
                         creationLocation,
                         fieldRef.Field,
                         fieldBorrow,
                         method: null,
                         [],
-                        fieldRef.Instance);
+                        fieldRef.Instance,
+                        State);
                     return true;
                 }
 
@@ -869,197 +915,6 @@ internal sealed class LocalLifetimeWalker(
 
         created = null!;
         return false;
-    }
-
-    private bool TryCreateLeaveOpenBorrow(
-        ISymbol targetSymbol,
-        IObjectCreationOperation creation,
-        Location creationLocation,
-        out LifetimeObject created)
-    {
-        if (creation.Constructor is null)
-        {
-            created = null!;
-            return false;
-        }
-
-        foreach (var arg in creation.Arguments)
-        {
-            if (arg.Parameter is null)
-            {
-                continue;
-            }
-
-            if (LifetimeContractSemantics.TryGetOwnedSpec(arg.Parameter, out var ownedSpec)
-                && ownedSpec.ConditionParameter is not null
-                && !LifetimeContractSemantics.EvaluateParameterCondition(
-                    invocation: null,
-                    creation,
-                    ownedSpec.ConditionParameter,
-                    ownedSpec.ExpectedValue,
-                    creation.Constructor))
-            {
-                var borrowSpec = new LifetimeContractSemantics.BorrowSpec([arg.Parameter.Name,]);
-                created = CreateBorrowObject(
-                    targetSymbol,
-                    creationLocation,
-                    creation.Constructor,
-                    borrowSpec,
-                    creation.Constructor,
-                    creation.Arguments,
-                    instance: null,
-                    isConditionalBorrow: true,
-                    isOwnedWrapper: true);
-                return true;
-            }
-        }
-
-        created = null!;
-        return false;
-    }
-
-    private LifetimeObject CreateBorrowObject(
-        ISymbol targetSymbol,
-        Location borrowLocation,
-        ISymbol annotatedSymbol,
-        in LifetimeContractSemantics.BorrowSpec spec,
-        IMethodSymbol? method,
-        in ImmutableArray<IArgumentOperation> arguments,
-        IOperation? instance,
-        bool isConditionalBorrow = false,
-        bool isOwnedWrapper = false)
-    {
-        var isInstanceMember = annotatedSymbol switch
-        {
-            IMethodSymbol m => !m.IsStatic && m.MethodKind != MethodKind.Constructor,
-            IPropertySymbol p => !p.IsStatic,
-            IFieldSymbol f => !f.IsStatic,
-            _ => false,
-        };
-
-        var sources = LifetimeContractSemantics.ResolveBorrowSources(spec, isInstanceMember);
-        var isStatic = sources.Contains(LifetimeContractSemantics.STATIC_SOURCE, StringComparer.Ordinal);
-        var isAnnotated = isConditionalBorrow
-            || LifetimeContractSemantics.HasBorrowAttribute(annotatedSymbol)
-            || BuiltInContracts.IsBuiltInThisBorrow(annotatedSymbol)
-            || BuiltInContracts.IsStaticSentinelMember(annotatedSymbol);
-
-        var borrowObj = State.Create(
-            targetSymbol,
-            borrowLocation,
-            isUsing: isOwnedWrapper && targetSymbol is ILocalSymbol local && State.IsUsingLocal(local),
-            isBorrowed: !isStatic && !isOwnedWrapper,
-            isStaticBorrow: isStatic,
-            isFromAnnotatedOrBuiltIn: isAnnotated);
-
-        if (isStatic)
-        {
-            return borrowObj;
-        }
-
-        foreach (var source in sources)
-        {
-            IOperation? hostOp = null;
-            if (string.Equals(source, LifetimeContractSemantics.THIS_SOURCE, StringComparison.Ordinal))
-            {
-                hostOp = instance;
-            }
-            else if (method is not null)
-            {
-                var param = method.Parameters.FirstOrDefault(p => string.Equals(p.Name, source, StringComparison.Ordinal));
-                if (param is not null)
-                {
-                    hostOp = arguments.FirstOrDefault(a => SymbolEqualityComparer.Default.Equals(a.Parameter, param))?.Value;
-                }
-            }
-
-            if (hostOp is null)
-            {
-                continue;
-            }
-
-            var hostObj = EnsureHostTracked(hostOp);
-            if (hostObj is not null)
-            {
-                borrowObj.AddBorrowHost(
-                    hostObj.Identity,
-                    hostObj.Symbol,
-                    hostObj.Symbol is ILocalSymbol,
-                    borrowLocation);
-                foreach (var transitiveHost in hostObj.BorrowHosts)
-                {
-                    borrowObj.AddBorrowHost(
-                        transitiveHost.HostIdentity,
-                        transitiveHost.HostSymbol,
-                        transitiveHost.HostIsLocal,
-                        borrowLocation);
-                }
-            }
-        }
-
-        return borrowObj;
-    }
-
-    private LifetimeObject? EnsureHostTracked(IOperation hostOp)
-    {
-        if (State.TryResolveLifetimeObject(hostOp, out var existing))
-        {
-            return existing;
-        }
-
-        var symbol = LifetimeContractSemantics.GetReferencedSymbol(State.Resolve(hostOp));
-        if (symbol is null)
-        {
-            return null;
-        }
-
-        // Non-disposable hosts (like Buffer) can be borrowed from; track them lazily without requiring release.
-        var hostObj = State.Create(
-            symbol,
-            symbol.Locations.FirstOrDefault() ?? hostOp.Syntax.GetLocation(),
-            isUsing: symbol is ILocalSymbol local && State.IsUsingLocal(local),
-            isBorrowed: symbol is IParameterSymbol,
-            isStaticBorrow: false,
-            isFromAnnotatedOrBuiltIn: true,
-            requiresRelease: false);
-        State.Set(symbol, hostObj);
-        return hostObj;
-    }
-
-    private void CheckHostBorrowsBeforeMutation(LifetimeObject host, IOperation mutationOp, Location mutationLocation)
-    {
-        if (liveness is null)
-        {
-            return;
-        }
-
-        foreach (var pair in State.GetBindings())
-        {
-            var borrowSym = pair.Key;
-            var borrowObj = pair.Value;
-            if (borrowObj.IsStaticBorrow)
-            {
-                continue;
-            }
-
-            foreach (var hostEntry in borrowObj.BorrowHosts)
-            {
-                if (hostEntry.HostIdentity != host.Identity)
-                {
-                    continue;
-                }
-
-                if (liveness.TryGetLiveUseAfter(mutationOp, borrowSym, out var nextUseLocation))
-                {
-                    _diagnostics.ReportBorrowViolation(
-                        mutationLocation,
-                        borrowSym.Name,
-                        host.Symbol.Name,
-                        hostEntry.BorrowLocation,
-                        nextUseLocation);
-                }
-            }
-        }
     }
 
     private void ReportReferencedUse(IOperation? operation, Location location)
@@ -1090,69 +945,8 @@ internal sealed class LocalLifetimeWalker(
             return;
         }
 
-        CheckHostBorrowsBeforeMutation(resource, operation, location);
+        BorrowLifetimeBinder.CheckHostBorrowsBeforeMutation(resource, operation, location, State, liveness, _diagnostics);
         _diagnostics.ReportOverwrite(resource.Overwrite(), location, resource.Symbol.Name);
-    }
-
-    private void CheckEscapingCallbackArgument(IOperation argumentValue, bool isAnnotatedBoundary)
-    {
-        var resolved = State.Resolve(argumentValue);
-        if (resolved is IDelegateCreationOperation delegateCreation)
-        {
-            resolved = State.Resolve(delegateCreation.Target);
-        }
-
-        List<(ISymbol Symbol, Location Location)> captured;
-        if (resolved is IAnonymousFunctionOperation anonymous)
-        {
-            var collector = new CaptureChecker(anonymous.Symbol);
-            collector.Visit(anonymous.Body);
-            captured = collector.Captured;
-        }
-        else if (resolved is IFlowAnonymousFunctionOperation flowAnonymous && graph is not null)
-        {
-            var anonGraph = graph.GetAnonymousFunctionControlFlowGraph(flowAnonymous);
-            var collector = new CaptureChecker(flowAnonymous.Symbol);
-            foreach (var block in anonGraph.Blocks)
-            {
-                foreach (var op in block.Operations)
-                {
-                    collector.Visit(op);
-                }
-
-                collector.Visit(block.BranchValue);
-            }
-
-            captured = collector.Captured;
-        }
-        else
-        {
-            return;
-        }
-
-        foreach (var (symbol, location) in captured)
-        {
-            if (!State.TryGet(symbol, out var resource))
-            {
-                continue;
-            }
-
-            if (!ShouldReportFor(resource, isAnnotatedBoundary))
-            {
-                continue;
-            }
-
-            if (resource.IsStaticBorrow)
-            {
-                continue;
-            }
-
-            var isShortLived = !resource.IsBorrowed || resource.BorrowHosts.Any(h => h.HostIsLocal);
-            if (isShortLived && !resource.HasReleasedState && !resource.HasMovedState)
-            {
-                _diagnostics.ReportEscapingCallbackCapture(location, symbol.Name, resource.CreationLocation);
-            }
-        }
     }
 
     private void CheckLocalFunctionRelease(IInvocationOperation operation)
@@ -1167,7 +961,13 @@ internal sealed class LocalLifetimeWalker(
         {
             if (State.TryGet(local, out var resource))
             {
-                CheckHostBorrowsBeforeMutation(resource, operation, operation.Syntax.GetLocation());
+                BorrowLifetimeBinder.CheckHostBorrowsBeforeMutation(
+                    resource,
+                    operation,
+                    operation.Syntax.GetLocation(),
+                    State,
+                    liveness,
+                    _diagnostics);
                 resource.Release();
             }
         }
@@ -1264,46 +1064,6 @@ internal sealed class LocalLifetimeWalker(
                 }
 
                 break;
-        }
-    }
-
-    /// <summary>
-    /// Gets or performs CaptureChecker.
-    /// </summary>
-    /// <param name="lambdaSymbol">The lambdaSymbol.</param>
-    private sealed class CaptureChecker(IMethodSymbol lambdaSymbol) : OperationWalker
-    {
-        /// <summary>
-        /// Gets or performs Captured.
-        /// </summary>
-        internal List<(ISymbol Symbol, Location Location)> Captured { get; } = [];
-
-        /// <summary>
-        /// Gets or performs VisitLocalReference.
-        /// </summary>
-        /// <param name="operation">The operation.</param>
-        public override void VisitLocalReference(ILocalReferenceOperation operation)
-        {
-            if (SymbolEqualityComparer.Default.Equals(operation.Local.ContainingSymbol, lambdaSymbol))
-            {
-                return;
-            }
-
-            Captured.Add((operation.Local, operation.Syntax.GetLocation()));
-        }
-
-        /// <summary>
-        /// Gets or performs VisitParameterReference.
-        /// </summary>
-        /// <param name="operation">The operation.</param>
-        public override void VisitParameterReference(IParameterReferenceOperation operation)
-        {
-            if (SymbolEqualityComparer.Default.Equals(operation.Parameter.ContainingSymbol, lambdaSymbol))
-            {
-                return;
-            }
-
-            Captured.Add((operation.Parameter, operation.Syntax.GetLocation()));
         }
     }
 }

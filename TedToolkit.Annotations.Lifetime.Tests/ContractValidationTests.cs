@@ -98,4 +98,36 @@ internal sealed class ContractValidationTests
         var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
         await Assert.That(diagnostics.Any(d => d.Id == "TAL015")).IsTrue();
     }
+
+    /// <summary>
+    /// Verifies <c>TAL014</c> for invalid constructor borrows, static <c>this</c>, and conditional <c>[Owned]</c>.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_report_TAL014_for_constructor_static_this_and_condition_errors()
+    {
+        const string source = """
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class BadMore
+            {
+                [Borrow]
+                public BadMore(Stream s) { }
+
+                [return: Borrow(Lifetime.This)]
+                public static Stream StaticThis(Stream s) => s;
+
+                public void MissingCond([Owned("missing", false)] Stream s) { }
+
+                public void NonBoolCond([Owned(nameof(count), false)] Stream s, int count) { }
+
+                public void OwnedAndRelease([Owned][Release] Stream s) { }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        var tal014 = diagnostics.Where(d => d.Id == "TAL014").ToList();
+        await Assert.That(tal014.Count).IsEqualTo(5);
+    }
 }

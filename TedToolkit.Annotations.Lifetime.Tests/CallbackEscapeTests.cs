@@ -75,4 +75,63 @@ internal sealed class CallbackEscapeTests
         var tal010 = diagnostics.Where(d => d.Id == "TAL010").ToList();
         await Assert.That(tal010.Count).IsEqualTo(2);
     }
+
+    /// <summary>
+    /// Verifies method-group escapes, local borrow captures, and static borrow exemptions.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_detect_method_group_and_borrowed_capture_while_allowing_static_borrow()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class Holder : IDisposable
+            {
+                [Owned] private readonly MemoryStream _s = new();
+                [Borrow] public MemoryStream Value => _s;
+                public void Dispose() => _s.Dispose();
+            }
+
+            public sealed class Runner
+            {
+                private static readonly MemoryStream _shared = new();
+
+                [return: Borrow(Lifetime.Static)]
+                public static MemoryStream GetShared() => _shared;
+
+                public event Action? OnTick;
+                public void Subscribe([Owned] Action action) { }
+            }
+
+            public sealed class C
+            {
+                public void MethodGroupEscape(Runner runner)
+                {
+                    using var ms = new MemoryStream();
+                    runner.Subscribe(ms.Flush);
+                    runner.OnTick += ms.Flush;
+                }
+
+                public void LocalBorrowCapture(Runner runner)
+                {
+                    using var h = new Holder();
+                    var v = h.Value;
+                    runner.Subscribe(() => v.WriteByte(1));
+                }
+
+                public void StaticBorrowAllowed(Runner runner)
+                {
+                    var shared = Runner.GetShared();
+                    runner.Subscribe(() => shared.WriteByte(1));
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        var tal010 = diagnostics.Where(d => d.Id == "TAL010").ToList();
+        await Assert.That(tal010.Count).IsEqualTo(3);
+    }
 }

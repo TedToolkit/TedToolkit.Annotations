@@ -297,4 +297,55 @@ internal sealed class BorrowLifetimeNllTests
         var tal009 = diagnostics.Where(d => d.Id == "TAL009").ToList();
         await Assert.That(tal009.Count).IsEqualTo(3);
     }
+
+    /// <summary>
+    /// Verifies moving or overwriting a host while a borrow is still live reports <c>TAL009</c>.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_report_TAL009_when_host_is_moved_or_overwritten_while_borrow_is_live()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class Holder : IDisposable
+            {
+                [Owned] private readonly MemoryStream _s = new();
+                [Borrow] public MemoryStream Value => _s;
+                public void Dispose() => _s.Dispose();
+            }
+
+            public sealed class Sink
+            {
+                public void Take([Owned] Holder h) => h.Dispose();
+            }
+
+            public sealed class C
+            {
+                public void MoveWhileBorrowed(Sink sink)
+                {
+                    var h = new Holder();
+                    var v = h.Value;
+                    sink.Take(h);
+                    v.WriteByte(1);
+                }
+
+                public void OverwriteWhileBorrowed()
+                {
+                    var h = new Holder();
+                    var v = h.Value;
+                    h = new Holder();
+                    v.WriteByte(1);
+                    h.Dispose();
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        var tal009 = diagnostics.Where(d => d.Id == "TAL009").ToList();
+        await Assert.That(tal009.Count).IsEqualTo(2);
+        await Assert.That(diagnostics.Any(d => d.Id == "TAL006")).IsTrue();
+    }
 }

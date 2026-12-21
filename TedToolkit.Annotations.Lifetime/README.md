@@ -16,9 +16,11 @@ dotnet add package TedToolkit.Annotations.Lifetime
 
 Analysis is enabled by default in `balanced` mode. No separate analyzer package is required.
 
-## Core Attributes
+## Core Scenarios & Examples
 
-### `[Owned]` — Ownership, Moves, Conditions, and Escaping Callbacks
+### 1. Affine Ownership, Moves, and `using` Lock-In (`[Owned]`)
+
+Moving an owned resource into an `[Owned]` parameter, field, or property transfers disposal responsibility and invalidates the previous local variable (`TAL003` on subsequent use or double move). A `using`-managed resource cannot be moved (`TAL011`) or returned (`TAL005`).
 
 ```csharp
 using TedToolkit.Annotations.Lifetime;
@@ -34,32 +36,24 @@ public sealed class Cache : IDisposable
         Current = stream;
     }
 
-    public bool TryOpen([Owned(true)] out FileStream? stream)
-    {
-        stream = File.OpenRead("data.bin");
-        return true;
-    }
-
-    public void Subscribe([Owned] Action handler)
-    {
-        // Escaping callback: callers cannot capture short-lived local resources.
-    }
-
     public void Dispose() => Current?.Dispose();
+}
+
+void Example(Cache cache)
+{
+    var stream = new MemoryStream();
+    cache.Store(stream);
+    // stream.WriteByte(1); // TAL003: ownership already moved to cache
 }
 ```
 
-Use `[Owned(nameof(leaveOpen), false)]` for `leaveOpen`-style constructors:
+### 2. NLL Borrowing, Transitive & Multi-Source Borrows, and `Lifetime.Static` (`[Borrow]`)
+
+`[Borrow]` works on both disposable and non-disposable types and permits multiple simultaneous borrows. Under NLL, a borrow ends at its last reachable use:
 
 ```csharp
-public sealed class Wrapper([Owned(nameof(leaveOpen), false)] Stream stream, bool leaveOpen = false);
-```
+using TedToolkit.Annotations.Lifetime;
 
-### `[Borrow]` — Non-Owning Borrows and Lifetime Binding
-
-`[Borrow]` works on both disposable and non-disposable types:
-
-```csharp
 public sealed class RaiiGuard<T> : IDisposable where T : IDisposable
 {
     [Owned]
@@ -74,26 +68,83 @@ public sealed class RaiiGuard<T> : IDisposable where T : IDisposable
     public void Dispose() => _value.Dispose();
 }
 
-public static class BufferViews
+void NllExample(RaiiGuard<MemoryStream> guard)
 {
-    [return: Borrow(nameof(buffer))]
-    public static ReadOnlyView Slice(Buffer buffer) => new(buffer);
-
-    [return: Borrow(Lifetime.Static)]
-    public static HttpClient GetSharedClient() => SharedClient;
+    var b1 = guard.Value;
+    var b2 = guard.Value; // Multiple simultaneous borrows are allowed.
+    b1.WriteByte(1);
+    b2.WriteByte(2);      // Last use of b1 & b2; borrows end here.
+    guard.Dispose();      // Valid!
 }
 ```
 
-Under NLL, a borrow ends at its last reachable use:
+Bind non-disposable views, transitive borrows, constructor wrappers, multi-source borrows, or static shared resources:
 
 ```csharp
-var guard = RaiiGuard.From(new MemoryStream());
-var stream = guard.Value;
-stream.WriteByte(1); // Last use of 'stream'; borrow ends here.
-guard.Dispose();     // Valid!
+public sealed class ReadOnlyView { }
+
+public sealed class DisposableReader : IDisposable
+{
+    [Borrow(nameof(stream))]
+    public DisposableReader(Stream stream) { }
+
+    public void Dispose() { }
+}
+
+public static class Views
+{
+    [return: Borrow(nameof(buffer))]
+    public static ReadOnlyView Slice(byte[] buffer) => new();
+
+    [return: Borrow(nameof(a), nameof(b))]
+    public static MemoryStream Pick(MemoryStream a, MemoryStream b) => a;
+
+    [return: Borrow(Lifetime.Static)]
+    public static Stream NullStream() => Stream.Null;
+}
 ```
 
-### `[Release]` — Disposal Hooks and Terminal Sinks
+### 3. `ref` Ownership Swap and Consume-and-Clear (`[Owned] ref` / `[Release] ref`)
+
+```csharp
+public static class StreamOps
+{
+    public static void Swap([Owned] ref MemoryStream current)
+    {
+        current.Dispose();
+        current = new MemoryStream();
+    }
+
+    public static void DisposeAndClear([Release] ref MemoryStream? current)
+    {
+        current?.Dispose();
+        current = null;
+    }
+}
+```
+
+### 4. Conditional Ownership (`Try*` and `leaveOpen`)
+
+```csharp
+public sealed class Factory
+{
+    public bool TryOpen([Owned(true)] out FileStream? stream)
+    {
+        stream = File.OpenRead("data.bin");
+        return true;
+    }
+}
+
+public sealed class Wrapper : IDisposable
+{
+    // Takes ownership when leaveOpen == false; borrows stream when leaveOpen == true.
+    public Wrapper([Owned(nameof(leaveOpen), false)] Stream stream, bool leaveOpen = false) { }
+
+    public void Dispose() { }
+}
+```
+
+### 5. Non-Disposable Rent/Release and Cross-Assembly `[Release]` Hooks
 
 ```csharp
 public abstract class GuardBase : IDisposable
@@ -116,9 +167,21 @@ public sealed class BufferPool
 }
 ```
 
+### 6. Scoped vs. Escaping Callbacks
+
+Ordinary / `[Borrow]` delegate parameters are scoped and may safely capture local resources. `[Owned]` delegate parameters, `+=` event subscriptions, and `Task.Run` / `Timer` callbacks escape the call and forbid capturing short-lived local owned or borrowed resources (`TAL010`), including method groups such as `ms.Flush`:
+
+```csharp
+public sealed class Runner
+{
+    public void RunScoped([Borrow] Action action) => action();
+    public void Subscribe([Owned] Action action) { }
+}
+```
+
 ## Configuration
 
-Control analyzer strictness in `.editorconfig` or MSBuild:
+Control analyzer strictness per-file or globally in `.editorconfig` or MSBuild:
 
 ```ini
 [*.cs]
@@ -146,7 +209,7 @@ tedtoolkit_lifetime_mode = balanced # disabled | annotated_only | balanced | str
 | `TAL010` | Error | Escaping callback captures a short-lived local resource | — |
 | `TAL011` | Error | Ownership cannot be moved out of a `using`-managed resource | — |
 | `TAL012` | Warning | Type owning a member lacks a compatible release contract | — |
-| `TAL013` | Warning | Owned member is not released in the type's release method | Add member disposal |
+| `TAL013` | Warning | Owned member is not released in the containing type's release method | Add member disposal |
 | `TAL014` | Error | Invalid lifetime contract | — |
 | `TAL015` | Error | Lifetime contract conflicts with base or interface member | — |
 

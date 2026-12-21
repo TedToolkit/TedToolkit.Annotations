@@ -105,10 +105,20 @@ public sealed class LifetimeCodeFixProvider : CodeFixProvider
         }
 
         var contract = DisposableContract.Create(semanticModel.Compilation);
-        var useAwait = variableType is not null
-            && !contract.IsSynchronouslyDisposable(variableType)
-            && contract.IsAsynchronouslyDisposable(variableType)
-            && IsInsideAsyncFunction(declaration);
+        if (variableType is null || !contract.IsDisposable(variableType))
+        {
+            return;
+        }
+
+        var isSyncDisposable = contract.IsSynchronouslyDisposable(variableType);
+        var isAsyncDisposable = contract.IsAsynchronouslyDisposable(variableType);
+        var isAsyncFunction = IsInsideAsyncFunction(declaration);
+        if (!isSyncDisposable && (!isAsyncDisposable || !isAsyncFunction))
+        {
+            return;
+        }
+
+        var useAwait = !isSyncDisposable && isAsyncDisposable && isAsyncFunction;
 
         context.RegisterCodeFix(
             CodeAction.Create(

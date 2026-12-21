@@ -86,4 +86,48 @@ internal sealed class LifetimeCodeFixTests
         var fixedSource = await LifetimeAnalyzerTestHelper.ApplyCodeFixAsync(source, "TAL013").ConfigureAwait(false);
         await Assert.That(fixedSource).Contains("_stream.Dispose();");
     }
+
+    /// <summary>
+    /// Verifies <c>await using</c> for async-only <c>TAL004</c> and no <c>using</c> fix for non-disposable rentals.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_add_await_using_for_async_only_and_skip_non_disposable_rent()
+    {
+        const string asyncSource = """
+            using System;
+            using System.Threading.Tasks;
+
+            public sealed class AsyncOnly : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public sealed class C
+            {
+                public async Task M()
+                {
+                    var res = new AsyncOnly();
+                }
+            }
+            """;
+
+        var fixedAsync = await LifetimeAnalyzerTestHelper.ApplyCodeFixAsync(asyncSource, "TAL004").ConfigureAwait(false);
+        await Assert.That(fixedAsync).Contains("await using var res = new AsyncOnly();");
+
+        const string rentSource = """
+            using System.Buffers;
+
+            public sealed class C
+            {
+                public void M()
+                {
+                    var buf = ArrayPool<byte>.Shared.Rent(128);
+                }
+            }
+            """;
+
+        var (_, actions) = await LifetimeAnalyzerTestHelper.GetCodeFixActionsAsync(rentSource, "TAL004").ConfigureAwait(false);
+        await Assert.That(actions).IsEmpty();
+    }
 }

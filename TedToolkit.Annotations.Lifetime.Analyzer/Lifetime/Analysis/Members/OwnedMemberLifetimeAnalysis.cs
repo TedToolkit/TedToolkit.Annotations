@@ -146,6 +146,21 @@ internal static class OwnedMemberLifetimeAnalysis
         }
     }
 
+    private static bool IsReleaseInvocation(IMethodSymbol method, DisposableContract contract)
+    {
+        return contract.IsSynchronousRelease(method)
+            || contract.IsAsynchronousRelease(method)
+            || LifetimeContractSemantics.IsReleaseMethod(method);
+    }
+
+    private static IEnumerable<IArgumentOperation> GetReleasedArguments(IInvocationOperation operation)
+    {
+        return operation.Arguments.Where(arg =>
+            arg.Parameter is not null
+            && (LifetimeContractSemantics.IsTransferredInput(arg.Parameter)
+                || LifetimeContractSemantics.IsReleaseParameter(arg.Parameter)));
+    }
+
     private static bool IsInTypeHierarchy(INamedTypeSymbol? derivedType, INamedTypeSymbol? baseType)
     {
         for (var current = derivedType?.OriginalDefinition; current is not null; current = current.BaseType?.OriginalDefinition)
@@ -414,7 +429,7 @@ internal static class OwnedMemberLifetimeAnalysis
             var memberIsAsync = _contract.IsAsynchronouslyDisposable(memberType);
             var ownerIsSync = _contract.IsSynchronouslyDisposable(_type);
             var ownerIsAsync = _contract.IsAsynchronouslyDisposable(_type);
-            var hasCustomRelease = _releaseMethods.Count > 0;
+            var hasCustomRelease = _releaseMethods.Any(LifetimeContractSemantics.IsReleaseMethod);
 
             if (memberIsSync && memberIsAsync)
             {
@@ -709,20 +724,15 @@ internal static class OwnedMemberLifetimeAnalysis
                 released.CalledMethods.Add(operation.TargetMethod);
             }
 
-            if ((contract.IsSynchronousRelease(operation.TargetMethod)
-                    || contract.IsAsynchronousRelease(operation.TargetMethod)
-                    || LifetimeContractSemantics.IsReleaseMethod(operation.TargetMethod))
+            if (IsReleaseInvocation(operation.TargetMethod, contract)
                 && ResolveMember(operation.Instance) is { } instanceMember)
             {
                 RecordRelease(instanceMember, operation.Syntax.GetLocation());
             }
 
-            foreach (var arg in operation.Arguments)
+            foreach (var arg in GetReleasedArguments(operation))
             {
-                if (arg.Parameter is not null
-                    && (LifetimeContractSemantics.IsTransferredInput(arg.Parameter)
-                        || LifetimeContractSemantics.IsReleaseParameter(arg.Parameter))
-                    && ResolveMember(arg.Value) is { } argMember)
+                if (ResolveMember(arg.Value) is { } argMember)
                 {
                     RecordRelease(argMember, arg.Value.Syntax.GetLocation());
                 }
@@ -794,9 +804,7 @@ internal static class OwnedMemberLifetimeAnalysis
         {
             base.VisitConditionalAccess(operation);
             if (operation.WhenNotNull is not IInvocationOperation invocation
-                || (!contract.IsSynchronousRelease(invocation.TargetMethod)
-                    && !contract.IsAsynchronousRelease(invocation.TargetMethod)
-                    && !LifetimeContractSemantics.IsReleaseMethod(invocation.TargetMethod))
+                || !IsReleaseInvocation(invocation.TargetMethod, contract)
                 || !TryGetCurrentInstanceMember(operation.Operation, ownerType, out var member)
                 || member is null
                 || !candidateMembers.Contains(member))
@@ -833,9 +841,7 @@ internal static class OwnedMemberLifetimeAnalysis
         public override void VisitInvocation(IInvocationOperation operation)
         {
             base.VisitInvocation(operation);
-            if ((contract.IsSynchronousRelease(operation.TargetMethod)
-                    || contract.IsAsynchronousRelease(operation.TargetMethod)
-                    || LifetimeContractSemantics.IsReleaseMethod(operation.TargetMethod))
+            if (IsReleaseInvocation(operation.TargetMethod, contract)
                 && TryGetCurrentInstanceMember(operation.Instance, ownerType, out var member)
                 && member is not null
                 && candidateMembers.Contains(member))
@@ -843,12 +849,9 @@ internal static class OwnedMemberLifetimeAnalysis
                 _releasedInMethod.Add(member);
             }
 
-            foreach (var arg in operation.Arguments)
+            foreach (var arg in GetReleasedArguments(operation))
             {
-                if (arg.Parameter is not null
-                    && (LifetimeContractSemantics.IsTransferredInput(arg.Parameter)
-                        || LifetimeContractSemantics.IsReleaseParameter(arg.Parameter))
-                    && TryGetCurrentInstanceMember(arg.Value, ownerType, out var argMember)
+                if (TryGetCurrentInstanceMember(arg.Value, ownerType, out var argMember)
                     && argMember is not null
                     && candidateMembers.Contains(argMember))
                 {
@@ -865,9 +868,7 @@ internal static class OwnedMemberLifetimeAnalysis
         {
             base.VisitConditionalAccess(operation);
             if (operation.WhenNotNull is not IInvocationOperation invocation
-                || (!contract.IsSynchronousRelease(invocation.TargetMethod)
-                    && !contract.IsAsynchronousRelease(invocation.TargetMethod)
-                    && !LifetimeContractSemantics.IsReleaseMethod(invocation.TargetMethod))
+                || !IsReleaseInvocation(invocation.TargetMethod, contract)
                 || !TryGetCurrentInstanceMember(operation.Operation, ownerType, out var member)
                 || member is null
                 || !candidateMembers.Contains(member))
@@ -977,6 +978,13 @@ internal static class OwnedMemberLifetimeAnalysis
 
         private bool IsOwnedValue(IOperation value)
         {
+            while (value is IConversionOperation or IParenthesizedOperation)
+            {
+                value = value is IConversionOperation conversion
+                    ? conversion.Operand
+                    : ((IParenthesizedOperation)value).Operand;
+            }
+
             if (value is IObjectCreationOperation creation
                 && creation.Type is not null
                 && contract.IsDisposable(creation.Type)

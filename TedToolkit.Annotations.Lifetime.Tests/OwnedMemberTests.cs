@@ -156,4 +156,84 @@ internal sealed class OwnedMemberTests
         await Assert.That(diagnostics.Count).IsEqualTo(1);
         await Assert.That(diagnostics[0].Id).IsEqualTo("TAL001");
     }
+
+    /// <summary>
+    /// Verifies <c>Dispose(bool)</c>, <c>DisposeAsyncCore()</c>, <c>TAL012</c> sync/async mismatch, and inferred fields.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_support_dispose_bool_async_core_mismatch_and_inferred_fields()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using System.Threading.Tasks;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class AsyncOnly : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public class DisposeBoolOwner : IDisposable
+            {
+                [Owned]
+                private readonly MemoryStream _stream = new();
+
+                public void Dispose()
+                {
+                    Dispose(true);
+                    GC.SuppressFinalize(this);
+                }
+
+                protected virtual void Dispose(bool disposing)
+                {
+                    if (disposing)
+                    {
+                        _stream.Dispose();
+                    }
+                }
+            }
+
+            public class AsyncCoreOwner : IAsyncDisposable
+            {
+                [Owned]
+                private readonly AsyncOnly _res = new();
+
+                public async ValueTask DisposeAsync()
+                {
+                    await DisposeAsyncCore().ConfigureAwait(false);
+                    GC.SuppressFinalize(this);
+                }
+
+                protected virtual ValueTask DisposeAsyncCore() => _res.DisposeAsync();
+            }
+
+            public sealed class SyncOwnerWithAsyncField : IDisposable
+            {
+                [Owned]
+                private readonly AsyncOnly _res = new();
+
+                public void Dispose() { }
+            }
+
+            public sealed class InferredOwner : IDisposable
+            {
+                private readonly MemoryStream _inferred;
+
+                public InferredOwner() => _inferred = new();
+
+                public void Dispose() { }
+            }
+            """;
+
+        var balanced = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(balanced.Count).IsEqualTo(2);
+        await Assert.That(balanced.Any(d => d.Id == "TAL012")).IsTrue();
+        await Assert.That(balanced.Any(d => d.Id == "TAL013")).IsTrue();
+
+        var annotatedOnly = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source, mode: "annotated_only").ConfigureAwait(false);
+        await Assert.That(annotatedOnly.Count).IsEqualTo(1);
+        await Assert.That(annotatedOnly[0].Id).IsEqualTo("TAL012");
+    }
 }

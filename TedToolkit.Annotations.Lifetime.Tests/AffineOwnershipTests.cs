@@ -780,4 +780,103 @@ internal sealed class AffineOwnershipTests
         await Assert.That(diagnostics.Count(d => d.Id == "TAL006")).IsEqualTo(2);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL009")).IsEqualTo(1);
     }
+
+    /// <summary>
+    /// Verifies null-conditional disposal (<c>ms?.Dispose()</c>), null-check branches,
+    /// null-coalescing assignment (<c>??=</c>), and local-function double release.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_handle_null_conditional_dispose_coalesce_assignment_and_local_function_double_release()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+
+            public sealed class C
+            {
+                public void ConditionalAccessDisposeValid()
+                {
+                    MemoryStream? ms = new MemoryStream();
+                    ms?.Dispose();
+                }
+
+                public void ConditionalAccessDoubleDispose()
+                {
+                    MemoryStream? ms = new MemoryStream();
+                    ms?.Dispose();
+                    ms?.Dispose();
+                }
+
+                public void ConditionalAccessDisposeNullThenAgain()
+                {
+                    MemoryStream? ms = new MemoryStream();
+                    ms?.Dispose();
+                    ms = null;
+                    ms?.Dispose();
+                }
+
+                public void IfNotNullDisposeValid()
+                {
+                    MemoryStream? ms = new MemoryStream();
+                    if (ms is not null)
+                    {
+                        ms.Dispose();
+                    }
+                }
+
+                public void IfNotNullEqualsDisposeValid()
+                {
+                    MemoryStream? ms = new MemoryStream();
+                    if (ms != null)
+                    {
+                        ms.Dispose();
+                    }
+                }
+
+                public void NullableConditionalInitAndDisposeValid(bool cond)
+                {
+                    MemoryStream? ms = null;
+                    if (cond)
+                    {
+                        ms = new MemoryStream();
+                    }
+
+                    ms?.Dispose();
+                }
+
+                public void CoalesceAssignLeak()
+                {
+                    MemoryStream? ms = null;
+                    ms ??= new MemoryStream();
+                }
+
+                public void CoalesceAssignValid()
+                {
+                    MemoryStream? ms = null;
+                    ms ??= new MemoryStream();
+                    ms.Dispose();
+                }
+
+                public void LocalFuncDoubleRelease()
+                {
+                    var ms = new MemoryStream();
+                    void Clean() => ms.Dispose();
+                    Clean();
+                    Clean();
+                }
+
+                public void ConditionalAccessDisposeBorrowed(MemoryStream? borrowed)
+                {
+                    borrowed?.Dispose();
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(4);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL001")).IsEqualTo(2);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL008")).IsEqualTo(1);
+    }
 }

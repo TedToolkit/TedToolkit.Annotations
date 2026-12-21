@@ -280,4 +280,43 @@ internal sealed class OwnedMemberTests
         await Assert.That(diagnostics.Any(d => d.Id == "TAL012")).IsTrue();
         await Assert.That(diagnostics.Any(d => d.Id == "TAL013")).IsTrue();
     }
+
+    /// <summary>
+    /// Verifies double overwrite after member release reports <c>TAL006</c> while null assignment does not.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_detect_double_overwrite_after_member_release()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class Owner : IDisposable
+            {
+                [Owned] private MemoryStream? _s;
+
+                public void DoubleOverwrite()
+                {
+                    _s?.Dispose();
+                    _s = new MemoryStream();
+                    _s = new MemoryStream();
+                }
+
+                public void DisposeNullThenAssign()
+                {
+                    _s?.Dispose();
+                    _s = null;
+                    _s = new MemoryStream();
+                }
+
+                public void Dispose() => _s?.Dispose();
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(1);
+        await Assert.That(diagnostics[0].Id).IsEqualTo("TAL006");
+    }
 }

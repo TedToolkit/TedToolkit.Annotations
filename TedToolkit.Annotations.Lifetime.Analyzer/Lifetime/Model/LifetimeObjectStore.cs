@@ -421,20 +421,21 @@ internal sealed class LifetimeObjectStore
 
         foreach (var pair in second._objects)
         {
-            if (first._objects.TryGetValue(pair.Key, out var firstResource)
-                && firstResource.Identity == pair.Value.Identity)
+            if (first._objects.TryGetValue(pair.Key, out var firstResource))
             {
-                merged._objects[pair.Key] = merged._allObjects[pair.Value.Identity];
+                if (firstResource.Identity == pair.Value.Identity)
+                {
+                    merged._objects[pair.Key] = merged._allObjects[pair.Value.Identity];
+                }
+                else
+                {
+                    merged._objects.Remove(pair.Key);
+                }
             }
             else
             {
-                merged._objects.Remove(pair.Key);
+                merged._objects[pair.Key] = merged._allObjects[pair.Value.Identity];
             }
-        }
-
-        foreach (var local in first._objects.Keys.Where(local => !second._objects.ContainsKey(local)).ToList())
-        {
-            merged._objects.Remove(local);
         }
 
         foreach (var pair in second._captureOrigins)

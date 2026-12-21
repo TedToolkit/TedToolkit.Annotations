@@ -918,9 +918,18 @@ internal static class OwnedMemberLifetimeAnalysis
             base.VisitSimpleAssignment(operation);
             if (!TryGetCurrentInstanceMember(operation.Target, ownerType, out var member)
                 || member is null
-                || !candidateMembers.Contains(member)
-                || _releasedInMethod.Contains(member))
+                || !candidateMembers.Contains(member))
             {
+                return;
+            }
+
+            if (_releasedInMethod.Remove(member))
+            {
+                if (operation.Value.ConstantValue is { HasValue: true, Value: null, })
+                {
+                    _releasedInMethod.Add(member);
+                }
+
                 return;
             }
 

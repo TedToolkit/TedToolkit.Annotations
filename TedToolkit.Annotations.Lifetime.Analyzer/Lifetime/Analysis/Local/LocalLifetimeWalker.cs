@@ -171,7 +171,7 @@ internal sealed class LocalLifetimeWalker(
             return;
         }
 
-        var target = LifetimeContractSemantics.GetReferencedSymbol(operation.Target);
+        var target = LifetimeContractSemantics.GetReferencedSymbol(State.Resolve(operation.Target));
         if (target is null)
         {
             return;
@@ -610,12 +610,14 @@ internal sealed class LocalLifetimeWalker(
             unwrapped = notOp.Operand;
         }
 
-        if (unwrapped is IIsNullOperation isNullOp)
+        if (TryGetNullCheckOperand(unwrapped, out var nullOperand, out var trueMeansNull))
         {
-            var isNullBranch = negated ? !branchTaken : branchTaken;
+            var isNullBranch = (negated ? !branchTaken : branchTaken) == trueMeansNull;
             if (isNullBranch
-                && store.TryResolveLifetimeObject(isNullOp.Operand, out var nullResource)
-                && nullResource.IsUsing)
+                && store.TryResolveLifetimeObject(nullOperand, out var nullResource)
+                && !nullResource.IsBorrowed
+                && !nullResource.IsStaticBorrow
+                && (!store.IsUsingLocal(nullResource.Symbol) || nullResource.IsUsing))
             {
                 nullResource.Release(allowUsingScopeExit: true);
             }
@@ -645,6 +647,58 @@ internal sealed class LocalLifetimeWalker(
                 resource.Release(allowUsingScopeExit: true);
             }
         }
+    }
+
+    private static bool TryGetNullCheckOperand(IOperation? operation, out IOperation operand, out bool trueMeansNull)
+    {
+        switch (operation)
+        {
+            case IIsNullOperation isNullOp:
+                operand = isNullOp.Operand;
+                trueMeansNull = true;
+                return true;
+
+            case IBinaryOperation { OperatorKind: BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals, } binary:
+                if (binary.RightOperand.ConstantValue is { HasValue: true, Value: null, })
+                {
+                    operand = binary.LeftOperand;
+                    trueMeansNull = binary.OperatorKind == BinaryOperatorKind.Equals;
+                    return true;
+                }
+
+                if (binary.LeftOperand.ConstantValue is { HasValue: true, Value: null, })
+                {
+                    operand = binary.RightOperand;
+                    trueMeansNull = binary.OperatorKind == BinaryOperatorKind.Equals;
+                    return true;
+                }
+
+                break;
+
+            case IIsPatternOperation isPattern:
+                if (isPattern.Pattern is IConstantPatternOperation { Value.ConstantValue: { HasValue: true, Value: null, }, })
+                {
+                    operand = isPattern.Value;
+                    trueMeansNull = true;
+                    return true;
+                }
+
+                if (isPattern.Pattern is INegatedPatternOperation
+                    {
+                        Pattern: IConstantPatternOperation { Value.ConstantValue: { HasValue: true, Value: null, }, },
+                    })
+                {
+                    operand = isPattern.Value;
+                    trueMeansNull = false;
+                    return true;
+                }
+
+                break;
+        }
+
+        operand = null!;
+        trueMeansNull = false;
+        return false;
     }
 
     /// <summary>
@@ -1444,7 +1498,11 @@ internal sealed class LocalLifetimeWalker(
             return;
         }
 
-        BorrowLifetimeBinder.CheckHostBorrowsBeforeMutation(resource, operation, location, State, liveness, _diagnostics);
+        if (!resource.HasReleasedState && !resource.HasMovedState)
+        {
+            BorrowLifetimeBinder.CheckHostBorrowsBeforeMutation(resource, operation, location, State, liveness, _diagnostics);
+        }
+
         _diagnostics.ReportOverwrite(resource.Overwrite(), location, resource.Symbol.Name);
     }
 
@@ -1458,17 +1516,24 @@ internal sealed class LocalLifetimeWalker(
 
         foreach (var local in releasedLocals)
         {
-            if (State.TryGet(local, out var resource))
+            if (!State.TryGet(local, out var resource) || !ShouldReportFor(resource))
             {
-                BorrowLifetimeBinder.CheckHostBorrowsBeforeMutation(
-                    resource,
-                    operation,
-                    operation.Syntax.GetLocation(),
-                    State,
-                    liveness,
-                    _diagnostics);
-                resource.Release();
+                continue;
             }
+
+            BorrowLifetimeBinder.CheckHostBorrowsBeforeMutation(
+                resource,
+                operation,
+                operation.Syntax.GetLocation(),
+                State,
+                liveness,
+                _diagnostics);
+            var result = resource.Release();
+            _diagnostics.ReportRelease(
+                result,
+                operation.Syntax.GetLocation(),
+                local.Name,
+                resource.CreationLocation);
         }
     }
 

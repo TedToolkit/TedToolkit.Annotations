@@ -1,0 +1,167 @@
+// -----------------------------------------------------------------------
+// <copyright file="BorrowLifetimeNllTests.cs" company="TedToolkit">
+// Copyright (c) TedToolkit. All rights reserved.
+// Licensed under the LGPL-3.0 license. See COPYING, COPYING.LESSER file in the project root for full license information.
+// </copyright>
+// -----------------------------------------------------------------------
+
+using System.IO;
+
+namespace TedToolkit.Annotations.Lifetime.Tests;
+
+/// <summary>
+/// Gets or performs BorrowLifetimeNllTests.
+/// </summary>
+internal sealed class BorrowLifetimeNllTests
+{
+    /// <summary>
+    /// Gets or performs Should_allow_multiple_simultaneous_borrows_and_nll_dispose_after_last_use.
+    /// </summary>
+    /// <returns>The result.</returns>
+    [Test]
+    public async Task Should_allow_multiple_simultaneous_borrows_and_nll_dispose_after_last_use()
+    {
+        const string source = """
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class Guard : System.IDisposable
+            {
+                [Owned] private readonly MemoryStream _s = new();
+                [Borrow] public MemoryStream Value => _s;
+                public void Dispose() => _s.Dispose();
+            }
+
+            public sealed class C
+            {
+                public void M()
+                {
+                    var guard = new Guard();
+                    var b1 = guard.Value;
+                    var b2 = guard.Value;
+                    b1.WriteByte(1);
+                    b2.WriteByte(2);
+                    guard.Dispose();
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics).IsEmpty();
+    }
+
+    /// <summary>
+    /// Gets or performs Should_report_TAL009_when_host_disposed_while_borrow_is_still_live.
+    /// </summary>
+    /// <returns>The result.</returns>
+    [Test]
+    public async Task Should_report_TAL009_when_host_disposed_while_borrow_is_still_live()
+    {
+        const string source = """
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class Guard : System.IDisposable
+            {
+                [Owned] private readonly MemoryStream _s = new();
+                [Borrow] public MemoryStream Value => _s;
+                public void Dispose() => _s.Dispose();
+            }
+
+            public sealed class C
+            {
+                public void M()
+                {
+                    var guard = new Guard();
+                    var stream = guard.Value;
+                    guard.Dispose();
+                    stream.WriteByte(1);
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        var violation = diagnostics.Single(d => d.Id == "TAL009");
+        await Assert.That(violation.AdditionalLocations.Count).IsEqualTo(2);
+    }
+
+    /// <summary>
+    /// Gets or performs Should_report_TAL009_when_borrow_outlives_using_block_or_escapes_return.
+    /// </summary>
+    /// <returns>The result.</returns>
+    [Test]
+    public async Task Should_report_TAL009_when_borrow_outlives_using_block_or_escapes_return()
+    {
+        const string source = """
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class View { public void Touch() { } }
+
+            public sealed class Host : System.IDisposable
+            {
+                [return: Borrow] public View GetView() => new();
+                public void Dispose() { }
+            }
+
+            public sealed class C
+            {
+                public void EscapeUsing()
+                {
+                    View v;
+                    using (var h = new Host())
+                    {
+                        v = h.GetView();
+                    }
+                    v.Touch();
+                }
+
+                public View EscapeReturn()
+                {
+                    using var h = new Host();
+                    return h.GetView();
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        var tal009 = diagnostics.Where(d => d.Id == "TAL009").ToList();
+        await Assert.That(tal009.Count).IsEqualTo(2);
+    }
+
+    /// <summary>
+    /// Gets or performs Should_allow_static_borrow_to_outlive_scope_and_forbid_disposing_borrow.
+    /// </summary>
+    /// <returns>The result.</returns>
+    [Test]
+    public async Task Should_allow_static_borrow_to_outlive_scope_and_forbid_disposing_borrow()
+    {
+        const string source = """
+            using System.IO;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class Provider
+            {
+                private static readonly MemoryStream _shared = new();
+
+                [return: Borrow(Lifetime.Static)]
+                public static MemoryStream GetShared() => _shared;
+            }
+
+            public sealed class C
+            {
+                public MemoryStream ReturnStatic() => Provider.GetShared();
+
+                public void BadDispose()
+                {
+                    var s = Provider.GetShared();
+                    s.Dispose();
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(1);
+        await Assert.That(diagnostics[0].Id).IsEqualTo("TAL008");
+    }
+}

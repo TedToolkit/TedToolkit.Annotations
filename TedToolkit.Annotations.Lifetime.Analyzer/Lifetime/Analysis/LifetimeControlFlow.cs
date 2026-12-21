@@ -1,0 +1,209 @@
+// -----------------------------------------------------------------------
+// <copyright file="LifetimeControlFlow.cs" company="TedToolkit">
+// Copyright (c) TedToolkit. All rights reserved.
+// Licensed under the LGPL-3.0 license. See COPYING, COPYING.LESSER file in the project root for full license information.
+// </copyright>
+// -----------------------------------------------------------------------
+
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.FlowAnalysis;
+using Microsoft.CodeAnalysis.Operations;
+
+namespace TedToolkit.Annotations.Analyzer.Lifetime.Analysis;
+
+/// <summary>
+/// Provides shared control-flow graph creation, successor construction, and fixed-point worklist execution.
+/// </summary>
+internal static class LifetimeControlFlow
+{
+    /// <summary>
+    /// Gets or performs GetRoot.
+    /// </summary>
+    /// <param name="operation">The operation.</param>
+    /// <returns>The result.</returns>
+    internal static IOperation GetRoot(IOperation operation)
+    {
+        while (operation.Parent is { } parent)
+        {
+            operation = parent;
+        }
+
+        return operation;
+    }
+
+    /// <summary>
+    /// Gets or performs TryCreateGraph.
+    /// </summary>
+    /// <param name="root">The root.</param>
+    /// <param name="cancellationToken">The cancellationToken.</param>
+    /// <returns>The result.</returns>
+    internal static ControlFlowGraph? TryCreateGraph(IOperation root, CancellationToken cancellationToken)
+    {
+        return root switch
+        {
+            IBlockOperation block => ControlFlowGraph.Create(block, cancellationToken),
+            IMethodBodyOperation methodBody => ControlFlowGraph.Create(methodBody, cancellationToken),
+            IConstructorBodyOperation constructorBody => ControlFlowGraph.Create(constructorBody, cancellationToken),
+            IFieldInitializerOperation fieldInitializer => ControlFlowGraph.Create(fieldInitializer, cancellationToken),
+            IPropertyInitializerOperation propertyInitializer => ControlFlowGraph.Create(propertyInitializer, cancellationToken),
+            IParameterInitializerOperation parameterInitializer => ControlFlowGraph.Create(parameterInitializer, cancellationToken),
+            _ => null,
+        };
+    }
+
+    /// <summary>
+    /// Gets or performs BuildSuccessors.
+    /// </summary>
+    /// <param name="graph">The graph.</param>
+    /// <param name="assumedTrueParameter">The assumedTrueParameter.</param>
+    /// <returns>The result.</returns>
+    internal static HashSet<int>[] BuildSuccessors(ControlFlowGraph graph, IParameterSymbol? assumedTrueParameter = null)
+    {
+        var successors = Enumerable.Range(0, graph.Blocks.Length).Select(_ => new HashSet<int>()).ToArray();
+        foreach (var block in graph.Blocks)
+        {
+            if (assumedTrueParameter is not null
+                && block.ConditionalSuccessor is not null
+                && TryEvaluateAssumingTrue(block.BranchValue, assumedTrueParameter, out var branchValue))
+            {
+                var takeConditional = (block.ConditionKind == ControlFlowConditionKind.WhenTrue && branchValue)
+                    || (block.ConditionKind == ControlFlowConditionKind.WhenFalse && !branchValue);
+                AddBranch(takeConditional ? block.ConditionalSuccessor : block.FallThroughSuccessor, successors);
+                continue;
+            }
+
+            AddBranch(block.FallThroughSuccessor, successors);
+            AddBranch(block.ConditionalSuccessor, successors);
+        }
+
+        return successors;
+    }
+
+    /// <summary>
+    /// Gets or performs RunWorklist.
+    /// </summary>
+    /// <typeparam name="TState">The abstract state type.</typeparam>
+    /// <param name="graph">The graph.</param>
+    /// <param name="successors">The successors.</param>
+    /// <param name="initialState">The initialState.</param>
+    /// <param name="clone">The clone.</param>
+    /// <param name="join">The join.</param>
+    /// <param name="equals">The equals.</param>
+    /// <param name="processBlock">The processBlock.</param>
+    /// <param name="cancellationToken">The cancellationToken.</param>
+    /// <param name="onEdge">Optional edge transfer.</param>
+    /// <returns>The result.</returns>
+    internal static TState?[] RunWorklist<TState>(
+        ControlFlowGraph graph,
+        HashSet<int>[] successors,
+        TState initialState,
+        Func<TState, TState> clone,
+        Func<TState, TState, TState> join,
+        Func<TState, TState, bool> equals,
+        Func<BasicBlock, TState, TState> processBlock,
+        CancellationToken cancellationToken,
+        Func<BasicBlock, int, TState, TState>? onEdge = null)
+        where TState : class
+    {
+        var inputs = new TState?[graph.Blocks.Length];
+        inputs[0] = initialState;
+        var pending = new Queue<BasicBlock>();
+        pending.Enqueue(graph.Blocks[0]);
+        while (pending.Count > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var block = pending.Dequeue();
+            if (inputs[block.Ordinal] is not { } input)
+            {
+                continue;
+            }
+
+            var output = processBlock(block, input);
+            foreach (var successor in successors[block.Ordinal])
+            {
+                var edgeOutput = onEdge is null ? output : onEdge(block, successor, output);
+                var current = inputs[successor];
+                var merged = current is null ? clone(edgeOutput) : join(current, edgeOutput);
+                if (current is not null && equals(current, merged))
+                {
+                    continue;
+                }
+
+                inputs[successor] = merged;
+                pending.Enqueue(graph.Blocks[successor]);
+            }
+        }
+
+        return inputs;
+    }
+
+    private static void AddBranch(ControlFlowBranch? branch, HashSet<int>[] successors)
+    {
+        if (branch?.Destination is not { } destination)
+        {
+            return;
+        }
+
+        var source = branch.Source.Ordinal;
+        foreach (var region in branch.FinallyRegions)
+        {
+            successors[source].Add(region.FirstBlockOrdinal);
+            source = region.LastBlockOrdinal;
+        }
+
+        successors[source].Add(destination.Ordinal);
+    }
+
+    private static bool TryEvaluateAssumingTrue(IOperation? operation, IParameterSymbol parameter, out bool result)
+    {
+        switch (operation)
+        {
+            case IParameterReferenceOperation parameterReference
+                when SymbolEqualityComparer.Default.Equals(parameterReference.Parameter, parameter):
+                result = true;
+                return true;
+
+            case IUnaryOperation { OperatorKind: UnaryOperatorKind.Not, } unary:
+                if (TryEvaluateAssumingTrue(unary.Operand, parameter, out var inner))
+                {
+                    result = !inner;
+                    return true;
+                }
+
+                break;
+
+            case IBinaryOperation { OperatorKind: BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals, } binary:
+                var isEquals = binary.OperatorKind == BinaryOperatorKind.Equals;
+                return TryEvaluateBinary(binary.LeftOperand, binary.RightOperand, parameter, isEquals, out result)
+                    || TryEvaluateBinary(binary.RightOperand, binary.LeftOperand, parameter, isEquals, out result);
+
+            case IConversionOperation conversion:
+                return TryEvaluateAssumingTrue(conversion.Operand, parameter, out result);
+
+            case IParenthesizedOperation parenthesized:
+                return TryEvaluateAssumingTrue(parenthesized.Operand, parameter, out result);
+        }
+
+        result = false;
+        return false;
+    }
+
+    private static bool TryEvaluateBinary(
+        IOperation expression,
+        IOperation constant,
+        IParameterSymbol parameter,
+        bool isEquals,
+        out bool result)
+    {
+        if (constant.ConstantValue is not { HasValue: true, Value: bool constantValue, }
+            || !TryEvaluateAssumingTrue(expression, parameter, out var evaluated))
+        {
+            result = false;
+            return false;
+        }
+
+        var equal = evaluated == constantValue;
+        result = isEquals ? equal : !equal;
+        return true;
+    }
+}

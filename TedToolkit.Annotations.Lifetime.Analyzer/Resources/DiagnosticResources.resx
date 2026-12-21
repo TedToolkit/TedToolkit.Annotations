@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype"><value>text/microsoft-resx</value></resheader>
+  <resheader name="version"><value>2.0</value></resheader>
+  <resheader name="reader"><value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
+  <resheader name="writer"><value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
+  <data name="TAL001Title" xml:space="preserve"><value>Resource is released more than once</value></data>
+  <data name="TAL001Message" xml:space="preserve"><value>Resource '{0}' is released more than once</value></data>
+  <data name="TAL002Title" xml:space="preserve"><value>Resource is used after release</value></data>
+  <data name="TAL002Message" xml:space="preserve"><value>Resource '{0}' is used after it was released</value></data>
+  <data name="TAL003Title" xml:space="preserve"><value>Resource is used after ownership moved</value></data>
+  <data name="TAL003Message" xml:space="preserve"><value>Resource '{0}' is used or transferred after its ownership was moved</value></data>
+  <data name="TAL004Title" xml:space="preserve"><value>Locally owned resource is not released</value></data>
+  <data name="TAL004Message" xml:space="preserve"><value>Resource '{0}' is neither released nor transferred to another owner</value></data>
+  <data name="TAL005Title" xml:space="preserve"><value>Released or using-managed resource is returned</value></data>
+  <data name="TAL005Message" xml:space="preserve"><value>Resource '{0}' cannot be returned after it was released or bound to a using scope</value></data>
+  <data name="TAL006Title" xml:space="preserve"><value>Owned resource is overwritten before release</value></data>
+  <data name="TAL006Message" xml:space="preserve"><value>Owned resource '{0}' must be released or transferred before it is overwritten</value></data>
+  <data name="TAL007Title" xml:space="preserve"><value>Asynchronous disposal result is not observed</value></data>
+  <data name="TAL007Message" xml:space="preserve"><value>The result of asynchronously disposing '{0}' must be awaited or returned</value></data>
+  <data name="TAL008Title" xml:space="preserve"><value>Borrowed resource cannot be released or moved</value></data>
+  <data name="TAL008Message" xml:space="preserve"><value>Resource '{0}' is borrowed and cannot be released or moved to an owned target</value></data>
+  <data name="TAL009Title" xml:space="preserve"><value>Borrow lifetime violation</value></data>
+  <data name="TAL009Message" xml:space="preserve"><value>Borrow '{0}' cannot outlive its host '{1}'</value></data>
+  <data name="TAL010Title" xml:space="preserve"><value>Escaping callback captures short-lived resource</value></data>
+  <data name="TAL010Message" xml:space="preserve"><value>Escaping callback captures '{0}', whose lifetime can end before the callback runs</value></data>
+  <data name="TAL011Title" xml:space="preserve"><value>Cannot move using-managed resource</value></data>
+  <data name="TAL011Message" xml:space="preserve"><value>Resource '{0}' is managed by a using construct and its ownership cannot be moved</value></data>
+  <data name="TAL012Title" xml:space="preserve"><value>Type owning a member lacks a release contract</value></data>
+  <data name="TAL012Message" xml:space="preserve"><value>Type '{0}' owns member '{1}' but does not implement a compatible release contract</value></data>
+  <data name="TAL013Title" xml:space="preserve"><value>Owned member is not released</value></data>
+  <data name="TAL013Message" xml:space="preserve"><value>Owned member '{0}' is not released or transferred by the containing type's release method</value></data>
+  <data name="TAL014Title" xml:space="preserve"><value>Lifetime contract is invalid</value></data>
+  <data name="TAL014Message" xml:space="preserve"><value>The lifetime annotation on '{0}' is invalid or references an unknown symbol</value></data>
+  <data name="TAL015Title" xml:space="preserve"><value>Lifetime contract conflicts with overridden or interface member</value></data>
+  <data name="TAL015Message" xml:space="preserve"><value>The lifetime contract on '{0}' conflicts with an overridden or interface declaration</value></data>
+  <data name="TAL004CodeFixTitle" xml:space="preserve"><value>Dispose with 'using'</value></data>
+  <data name="TAL007CodeFixTitle" xml:space="preserve"><value>Await 'DisposeAsync()'</value></data>
+  <data name="TAL013CodeFixTitle" xml:space="preserve"><value>Dispose owned member in release method</value></data>
+</root>

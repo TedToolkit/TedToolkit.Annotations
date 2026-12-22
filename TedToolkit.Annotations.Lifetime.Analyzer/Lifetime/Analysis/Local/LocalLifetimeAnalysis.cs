@@ -196,7 +196,7 @@ internal static class LocalLifetimeAnalysis
                 graph,
                 cancellationToken),
             cancellationToken,
-            ApplyTryEdge);
+            (block, successor, output) => ApplyTryEdge(block, successor, output, contract));
 
         var reportedLeaks = new HashSet<Location>();
         void ReportUnique(Diagnostic diagnostic)
@@ -352,7 +352,7 @@ internal static class LocalLifetimeAnalysis
                     continue;
                 }
 
-                var edgeOutput = ApplyTryEdge(block, succ, output);
+                var edgeOutput = ApplyTryEdge(block, succ, output, contract);
                 if (!regionInputs.TryGetValue(succ, out var existing))
                 {
                     regionInputs[succ] = edgeOutput.Clone();
@@ -431,10 +431,14 @@ internal static class LocalLifetimeAnalysis
         return walker.State;
     }
 
-    private static LifetimeObjectStore ApplyTryEdge(BasicBlock block, int successor, LifetimeObjectStore output)
+    private static LifetimeObjectStore ApplyTryEdge(
+        BasicBlock block,
+        int successor,
+        LifetimeObjectStore output,
+        DisposableContract contract)
     {
         return LifetimeControlFlow.TryGetBranchTaken(block, successor, out var branchTaken)
-            ? LocalLifetimeWalker.ApplyTryEdge(block.BranchValue!, branchTaken, output)
+            ? LocalLifetimeWalker.ApplyTryEdge(block.BranchValue!, branchTaken, output, contract)
             : output;
     }
 
@@ -487,17 +491,23 @@ internal static class LocalLifetimeAnalysis
                 continue;
             }
 
-            if (contract.IsDisposable(parameter.Type) || LifetimeContractSemantics.HasBorrowAttribute(parameter))
+            if (LifetimeDefaults.IsResourceType(parameter.Type, contract)
+                || LifetimeContractSemantics.HasBorrowAttribute(parameter)
+                || LifetimeDefaults.TryGetTypeBorrowSpec(parameter.Type, out _))
             {
                 var location = parameter.Locations.FirstOrDefault() ?? Location.None;
-                var isStatic = LifetimeContractSemantics.TryGetBorrowSpec(parameter, out var spec) && spec.IsStatic;
+                var isStatic = (LifetimeContractSemantics.TryGetBorrowSpec(parameter, out var spec) && spec.IsStatic)
+                    || (LifetimeDefaults.TryGetTypeBorrowSpec(parameter.Type, out var typeSpec) && typeSpec.IsStatic);
+                var isFromAnnotated = LifetimeContractSemantics.HasBorrowAttribute(parameter)
+                    || LifetimeDefaults.HasInstanceReleaseMethod(parameter.Type)
+                    || LifetimeDefaults.TryGetTypeBorrowSpec(parameter.Type, out _);
                 var obj = store.Create(
                     parameter,
                     location,
                     isUsing: usingLocals.Contains(parameter),
                     isBorrowed: !isStatic,
                     isStaticBorrow: isStatic,
-                    isFromAnnotatedOrBuiltIn: LifetimeContractSemantics.HasBorrowAttribute(parameter));
+                    isFromAnnotatedOrBuiltIn: isFromAnnotated);
                 store.Set(parameter, obj);
             }
         }

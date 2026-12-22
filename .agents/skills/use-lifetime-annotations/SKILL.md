@@ -10,6 +10,16 @@ description: >-
 Express resource ownership, non-owning borrows, and release hooks with three minimal attributes:
 `[Owned]`, `[Borrow]`, and `[Release]`.
 
+## Defaults & Elision (Annotate Only What Differs)
+
+Resource types (`IDisposable`, `IAsyncDisposable` excluding `Task`, or types with an instance `[Release]` method) and `[Borrow]`-annotated view types follow these defaults without explicit attributes:
+
+- **Method returns & `out` parameters**: Resource returns and non-`Try*` `out` parameters default to `[return: Owned]` / `[Owned]`; `bool Try*(out Resource?)` and `[NotNullWhen(true)]` default to `[Owned(true)]` (while collection `TryGetValue`/`TryPeek` default to `[Borrow]`); `[Borrow]` view types and `ref struct` views on resource types default to `[return: Borrow]` / `[Borrow]`.
+- **Properties & static/external fields**: Instance resource/`[Borrow]`/`ref struct` reads default to `[Borrow]` (`this`); static resource/`[Borrow]` properties and fields default to `[Borrow(Static = true)]`.
+- **`leaveOpen` convention**: A single resource parameter paired with `bool leaveOpen` on a resource constructor or factory defaults to `[Owned(nameof(leaveOpen), false)]`.
+- **Borrow source elision**: Instance borrows without `[Borrow]` parameters bind to `this`; parameterless `static` borrows default to `Static = true`; `static` methods/constructors with a single candidate host parameter automatically bind to that parameter (use explicit `[Borrow]` when multiple candidates exist, or `Static = true` when key-only).
+- **Members & `ReleasedBy`**: Resource fields and auto-properties assigned owned resources are inferred as `[Owned]`; `[return: Owned(ReleasedBy = nameof(Return))]` automatically treats the matching `Return(...)` parameter as `[Release]`.
+
 ## Usage
 
 - **`[Owned]`**: Transfers affine ownership into a parameter, field, property, return value, or escaping callback.

@@ -85,6 +85,7 @@ internal sealed class LifetimeObjectStore
     /// <param name="isStaticBorrow">The isStaticBorrow.</param>
     /// <param name="isFromAnnotatedOrBuiltIn">The isFromAnnotatedOrBuiltIn.</param>
     /// <param name="requiresRelease">Whether leaving scope without release constitutes a leak.</param>
+    /// <param name="releasedByMethodName">Optional instance release method name specified by <c>ReleasedBy</c>.</param>
     /// <returns>The result.</returns>
     internal LifetimeObject Create(
         ISymbol symbol,
@@ -93,7 +94,8 @@ internal sealed class LifetimeObjectStore
         bool isBorrowed,
         bool isStaticBorrow = false,
         bool isFromAnnotatedOrBuiltIn = false,
-        bool requiresRelease = true)
+        bool requiresRelease = true,
+        string? releasedByMethodName = null)
     {
         var resource = new LifetimeObject(
             symbol,
@@ -103,7 +105,8 @@ internal sealed class LifetimeObjectStore
             isStaticBorrow,
             isFromAnnotatedOrBuiltIn,
             _identities.GetIdentity(creationLocation),
-            requiresRelease);
+            requiresRelease,
+            releasedByMethodName);
         if (_guaranteedReleaseSymbols.Contains(symbol))
         {
             _identities.MarkGuaranteedRelease(resource.Identity);

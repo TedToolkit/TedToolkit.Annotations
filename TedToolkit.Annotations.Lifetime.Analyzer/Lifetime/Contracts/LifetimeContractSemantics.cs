@@ -170,6 +170,50 @@ internal static class LifetimeContractSemantics
     }
 
     /// <summary>
+    /// Resolves an <c>[Owned]</c> contract including convention-based defaults (<c>Try*</c> and <c>leaveOpen</c>).
+    /// </summary>
+    /// <param name="symbol">The symbol.</param>
+    /// <param name="contract">The disposal contract.</param>
+    /// <param name="spec">The resolved specification.</param>
+    /// <param name="isExplicitOrBuiltIn">Whether the contract comes from an explicit attribute, built-in rule, or <c>[Release]</c> type.</param>
+    /// <returns>The result.</returns>
+    internal static bool TryGetEffectiveOwnedSpec(
+        ISymbol symbol,
+        DisposableContract contract,
+        out OwnedSpec spec,
+        out bool isExplicitOrBuiltIn)
+    {
+        if (TryGetOwnedSpec(symbol, out spec))
+        {
+            isExplicitOrBuiltIn = true;
+            return true;
+        }
+
+        if (symbol is IParameterSymbol parameter
+            && !HasBorrowAttribute(parameter)
+            && !HasReleaseAttribute(parameter)
+            && !BuiltInContracts.IsBuiltInBorrowedOutParameter(parameter))
+        {
+            if (LifetimeDefaults.TryGetDefaultTryOutOwnedSpec(parameter, contract, out spec))
+            {
+                isExplicitOrBuiltIn = LifetimeDefaults.HasInstanceReleaseMethod(parameter.Type);
+                return true;
+            }
+
+            if (LifetimeDefaults.TryGetDefaultLeaveOpenCondition(parameter, contract, out var condParam, out var expected))
+            {
+                spec = new(false, false, condParam, expected, null);
+                isExplicitOrBuiltIn = LifetimeDefaults.HasInstanceReleaseMethod(parameter.Type);
+                return true;
+            }
+        }
+
+        isExplicitOrBuiltIn = false;
+        spec = default;
+        return false;
+    }
+
+    /// <summary>
     /// Gets or performs TryGetBorrowSpec.
     /// </summary>
     /// <param name="symbol">The symbol.</param>
@@ -201,8 +245,59 @@ internal static class LifetimeContractSemantics
             return true;
         }
 
+        if (symbol is IParameterSymbol parameter && BuiltInContracts.IsBuiltInBorrowedOutParameter(parameter))
+        {
+            spec = new(isStatic: false, includeThis: true);
+            return true;
+        }
+
         spec = default;
         return false;
+    }
+
+    /// <summary>
+    /// Resolves a <c>[Borrow]</c> contract including type-level and default borrow semantics.
+    /// </summary>
+    /// <param name="symbol">The symbol.</param>
+    /// <param name="contract">The disposal contract.</param>
+    /// <param name="spec">The resolved borrow specification.</param>
+    /// <param name="isExplicitOrTypeAnnotated">Whether the contract comes from an explicit attribute, built-in rule, type-level <c>[Borrow]</c>, or <c>[Release]</c> type.</param>
+    /// <returns>The result.</returns>
+    internal static bool TryGetEffectiveBorrowSpec(
+        ISymbol symbol,
+        DisposableContract contract,
+        out BorrowSpec spec,
+        out bool isExplicitOrTypeAnnotated)
+    {
+        if (TryGetBorrowSpec(symbol, out spec))
+        {
+            isExplicitOrTypeAnnotated = true;
+            return true;
+        }
+
+        if (symbol is not IPropertySymbol && HasOwnedAttribute(symbol))
+        {
+            isExplicitOrTypeAnnotated = false;
+            spec = default;
+            return false;
+        }
+
+        switch (symbol)
+        {
+            case IMethodSymbol method:
+                return LifetimeDefaults.TryGetDefaultReturnBorrowSpec(method, contract, out spec, out isExplicitOrTypeAnnotated);
+
+            case IPropertySymbol property:
+                return LifetimeDefaults.TryGetDefaultPropertyBorrowSpec(property, contract, out spec, out isExplicitOrTypeAnnotated);
+
+            case IParameterSymbol parameter:
+                return LifetimeDefaults.TryGetDefaultOutBorrowSpec(parameter, out spec, out isExplicitOrTypeAnnotated);
+
+            default:
+                isExplicitOrTypeAnnotated = false;
+                spec = default;
+                return false;
+        }
     }
 
     /// <summary>
@@ -236,7 +331,9 @@ internal static class LifetimeContractSemantics
     /// <returns>The result.</returns>
     internal static bool IsReleaseParameter(IParameterSymbol parameter)
     {
-        return HasReleaseAttribute(parameter) || BuiltInContracts.IsBuiltInReleaseParameter(parameter);
+        return HasReleaseAttribute(parameter)
+            || BuiltInContracts.IsBuiltInReleaseParameter(parameter)
+            || LifetimeDefaults.IsImplicitReleasedByParameter(parameter);
     }
 
     /// <summary>
@@ -277,7 +374,9 @@ internal static class LifetimeContractSemantics
     /// <returns>The result.</returns>
     internal static bool IsReturnOwned(IMethodSymbol method, DisposableContract contract)
     {
-        if (TryGetBorrowSpec(method, out _))
+        if (TryGetBorrowSpec(method, out _)
+            || LifetimeDefaults.TryGetTypeBorrowSpec(method.ReturnType, out _)
+            || LifetimeDefaults.IsRefStructViewReturn(method, contract))
         {
             return false;
         }
@@ -287,19 +386,13 @@ internal static class LifetimeContractSemantics
             return true;
         }
 
-        if (method.AssociatedSymbol is IPropertySymbol property)
+        if (method.AssociatedSymbol is IPropertySymbol)
         {
             // Property getters borrow by default (even on [Owned] properties) unless explicitly marked [return: Owned].
             return false;
         }
 
-        if (BuiltInContracts.IsExemptDisposableType(method.ReturnType)
-            || BuiltInContracts.IsStaticSentinelMember(method))
-        {
-            return false;
-        }
-
-        return contract.IsDisposable(method.ReturnType);
+        return LifetimeDefaults.IsResourceType(method.ReturnType, contract);
     }
 
     /// <summary>
@@ -310,7 +403,8 @@ internal static class LifetimeContractSemantics
     /// <returns>The result.</returns>
     internal static bool IsOutputOwned(IParameterSymbol parameter, DisposableContract contract)
     {
-        if (TryGetBorrowSpec(parameter, out _))
+        if (TryGetBorrowSpec(parameter, out _)
+            || LifetimeDefaults.TryGetTypeBorrowSpec(parameter.Type, out _))
         {
             return false;
         }
@@ -320,12 +414,12 @@ internal static class LifetimeContractSemantics
             return true;
         }
 
-        if (parameter.RefKind != RefKind.Out || BuiltInContracts.IsExemptDisposableType(parameter.Type))
+        if (parameter.RefKind != RefKind.Out)
         {
             return false;
         }
 
-        return contract.IsDisposable(parameter.Type);
+        return LifetimeDefaults.IsResourceType(parameter.Type, contract);
     }
 
     /// <summary>
@@ -581,7 +675,7 @@ internal static class LifetimeContractSemantics
             foreach (var interfaceProperty in @interface.GetMembers().OfType<IPropertySymbol>())
             {
                 if (property.ContainingType.FindImplementationForInterfaceMember(interfaceProperty) is IPropertySymbol implementation
-                    && SymbolEqualityComparer.Default.Equals(implementation, property)
+                    && IsInOverrideChain(property, implementation)
                     && seen.Add(interfaceProperty))
                 {
                     yield return interfaceProperty;
@@ -783,7 +877,12 @@ internal static class LifetimeContractSemantics
         return new(hasReturnCond, returnVal, condParam, expectedVal, releasedBy);
     }
 
-    private static BorrowSpec ParseBorrowAttribute(AttributeData attr)
+    /// <summary>
+    /// Parses a <see cref="BorrowSpec"/> from a <c>[Borrow]</c> attribute.
+    /// </summary>
+    /// <param name="attr">The attribute data.</param>
+    /// <returns>The parsed specification.</returns>
+    internal static BorrowSpec ParseBorrowAttribute(AttributeData attr)
     {
         var isStatic = false;
         var includeThis = false;
@@ -805,6 +904,19 @@ internal static class LifetimeContractSemantics
     private static bool IsInOverrideChain(IMethodSymbol method, IMethodSymbol candidate)
     {
         for (var current = method; current is not null; current = current.OverriddenMethod)
+        {
+            if (SymbolEqualityComparer.Default.Equals(current, candidate))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsInOverrideChain(IPropertySymbol property, IPropertySymbol candidate)
+    {
+        for (var current = property; current is not null; current = current.OverriddenProperty)
         {
             if (SymbolEqualityComparer.Default.Equals(current, candidate))
             {

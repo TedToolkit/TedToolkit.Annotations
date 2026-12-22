@@ -213,6 +213,10 @@ internal static class OwnedMemberLifetimeAnalysis
 
         private readonly HashSet<IPropertySymbol> _ownedProperties = new(SymbolEqualityComparer.Default);
 
+        private readonly HashSet<IPropertySymbol> _candidateAutoProperties = new(SymbolEqualityComparer.Default);
+
+        private readonly HashSet<IPropertySymbol> _inferredOwnedProperties = new(SymbolEqualityComparer.Default);
+
         private readonly HashSet<IParameterSymbol> _primaryOwnedParameters = new(SymbolEqualityComparer.Default);
 
         private readonly HashSet<IParameterSymbol> _transferredPrimaryOwnedParameters = new(SymbolEqualityComparer.Default);
@@ -264,14 +268,14 @@ internal static class OwnedMemberLifetimeAnalysis
 
             foreach (var field in type.GetMembers().OfType<IFieldSymbol>())
             {
-                if (field.IsStatic)
+                if (field.IsStatic || field.IsImplicitlyDeclared)
                 {
                     continue;
                 }
 
                 var isExplicitlyOwned = LifetimeContractSemantics.IsOwnedField(field);
                 var isExplicitlyBorrowed = LifetimeContractSemantics.IsBorrowedField(field);
-                if (!isExplicitlyOwned && !contract.IsDisposable(field.Type))
+                if (!isExplicitlyOwned && !LifetimeDefaults.IsResourceType(field.Type, contract))
                 {
                     continue;
                 }
@@ -290,11 +294,23 @@ internal static class OwnedMemberLifetimeAnalysis
 
             foreach (var property in type.GetMembers().OfType<IPropertySymbol>())
             {
-                if (!property.IsStatic
-                    && property.SetMethod is not null
-                    && LifetimeContractSemantics.IsOwnedProperty(property))
+                if (property.IsStatic)
+                {
+                    continue;
+                }
+
+                var isAuto = LifetimeDefaults.IsAutoProperty(property);
+                if (LifetimeContractSemantics.IsOwnedProperty(property)
+                    && (property.SetMethod is not null || isAuto))
                 {
                     _ownedProperties.Add(property);
+                    _candidateMembers.Add(property);
+                }
+                else if (isAuto
+                    && !LifetimeContractSemantics.HasBorrowAttribute(property)
+                    && LifetimeDefaults.IsResourceType(property.Type, contract))
+                {
+                    _candidateAutoProperties.Add(property);
                     _candidateMembers.Add(property);
                 }
             }
@@ -343,7 +359,18 @@ internal static class OwnedMemberLifetimeAnalysis
                 return;
             }
 
-            if (_releaseMethods.Contains(method) || summary.Overwrites.Count == 0)
+            if (_releaseMethods.Contains(method))
+            {
+                return;
+            }
+
+            if (!method.IsStatic
+                && SymbolEqualityComparer.Default.Equals(method.ContainingType.OriginalDefinition, _type))
+            {
+                CollectInferredOwnedFields(context.OperationBlocks);
+            }
+
+            if (summary.Overwrites.Count == 0)
             {
                 return;
             }
@@ -369,15 +396,27 @@ internal static class OwnedMemberLifetimeAnalysis
             lock (_gate)
             {
                 var ownedFields = new HashSet<IFieldSymbol>(_explicitlyOwnedFields, SymbolEqualityComparer.Default);
-                if (_mode != LifetimeAnalysisMode.AnnotatedOnly)
+                foreach (var inferredField in _inferredOwnedFields)
                 {
-                    ownedFields.UnionWith(_inferredOwnedFields);
+                    if (ShouldIncludeInferredMember(inferredField.Type))
+                    {
+                        ownedFields.Add(inferredField);
+                    }
                 }
 
                 ownedFields.ExceptWith(_borrowedFields);
 
+                var ownedProperties = new HashSet<IPropertySymbol>(_ownedProperties, SymbolEqualityComparer.Default);
+                foreach (var inferredProperty in _inferredOwnedProperties)
+                {
+                    if (ShouldIncludeInferredMember(inferredProperty.Type))
+                    {
+                        ownedProperties.Add(inferredProperty);
+                    }
+                }
+
                 var ownedMembers = new HashSet<ISymbol>(ownedFields, SymbolEqualityComparer.Default);
-                ownedMembers.UnionWith(_ownedProperties);
+                ownedMembers.UnionWith(ownedProperties);
                 ownedMembers.UnionWith(_primaryOwnedParameters.Where(p => !_transferredPrimaryOwnedParameters.Contains(p)));
                 if (ownedMembers.Count == 0)
                 {
@@ -440,9 +479,20 @@ internal static class OwnedMemberLifetimeAnalysis
             }
         }
 
+        private bool ShouldIncludeInferredMember(ITypeSymbol memberType)
+        {
+            return _mode != LifetimeAnalysisMode.AnnotatedOnly
+                || LifetimeDefaults.HasInstanceReleaseMethod(memberType);
+        }
+
         private void CollectInferredOwnedFields(in ImmutableArray<IOperation> operationBlocks)
         {
-            var collector = new OwnedFieldAssignmentCollector(_candidateFields, _primaryOwnedParameters, _contract);
+            var collector = new OwnedFieldAssignmentCollector(
+                _type,
+                _candidateFields,
+                _candidateAutoProperties,
+                _primaryOwnedParameters,
+                _contract);
             foreach (var operationBlock in operationBlocks)
             {
                 collector.Visit(operationBlock);
@@ -451,6 +501,7 @@ internal static class OwnedMemberLifetimeAnalysis
             lock (_gate)
             {
                 _inferredOwnedFields.UnionWith(collector.OwnedFields);
+                _inferredOwnedProperties.UnionWith(collector.OwnedProperties);
                 _transferredPrimaryOwnedParameters.UnionWith(collector.TransferredParameters);
             }
         }
@@ -1020,25 +1071,48 @@ internal static class OwnedMemberLifetimeAnalysis
     }
 
     /// <summary>
-    /// Gets or performs OwnedFieldAssignmentCollector.
+    /// Collects fields, auto-properties, and primary-constructor parameters that receive owned resources.
     /// </summary>
+    /// <param name="ownerType">The owning type.</param>
     /// <param name="candidateFields">The candidateFields.</param>
+    /// <param name="candidateAutoProperties">The candidateAutoProperties.</param>
     /// <param name="primaryOwnedParameters">The primaryOwnedParameters.</param>
     /// <param name="contract">The contract.</param>
     private sealed class OwnedFieldAssignmentCollector(
+        INamedTypeSymbol ownerType,
         HashSet<IFieldSymbol> candidateFields,
+        HashSet<IPropertySymbol> candidateAutoProperties,
         HashSet<IParameterSymbol> primaryOwnedParameters,
         DisposableContract contract) : OperationWalker
     {
+        private readonly HashSet<ILocalSymbol> _ownedLocals = new(SymbolEqualityComparer.Default);
+
         /// <summary>
         /// Gets or performs OwnedFields.
         /// </summary>
         internal HashSet<IFieldSymbol> OwnedFields { get; } = new(SymbolEqualityComparer.Default);
 
         /// <summary>
+        /// Gets the auto-properties assigned an owned resource.
+        /// </summary>
+        internal HashSet<IPropertySymbol> OwnedProperties { get; } = new(SymbolEqualityComparer.Default);
+
+        /// <summary>
         /// Gets the primary constructor <c>[Owned]</c> parameters transferred or released during initialization.
         /// </summary>
         internal HashSet<IParameterSymbol> TransferredParameters { get; } = new(SymbolEqualityComparer.Default);
+
+        /// <inheritdoc />
+        public override void VisitVariableDeclarator(IVariableDeclaratorOperation operation)
+        {
+            base.VisitVariableDeclarator(operation);
+            if (operation.Initializer?.Value is not { } initValue || !IsOwnedValue(initValue))
+            {
+                return;
+            }
+
+            _ownedLocals.Add(operation.Symbol);
+        }
 
         /// <summary>
         /// Gets or performs VisitSimpleAssignment.
@@ -1047,22 +1121,40 @@ internal static class OwnedMemberLifetimeAnalysis
         public override void VisitSimpleAssignment(ISimpleAssignmentOperation operation)
         {
             base.VisitSimpleAssignment(operation);
-            if (LifetimeContractSemantics.GetReferencedParameter(operation.Value) is { } assignedParam
-                && primaryOwnedParameters.Contains(assignedParam))
+            if (LifetimeContractSemantics.GetReferencedLocal(operation.Target) is { } targetLocal)
             {
-                TransferredParameters.Add(assignedParam);
+                if (IsOwnedValue(operation.Value))
+                {
+                    _ownedLocals.Add(targetLocal);
+                }
+                else
+                {
+                    _ownedLocals.Remove(targetLocal);
+                }
             }
 
-            var field = LifetimeContractSemantics.GetReferencedField(operation.Target);
-            if (field is null
-                || !candidateFields.Contains(field)
-                || !contract.IsDisposable(field.Type)
+            TrackPrimaryParameterTransfer(operation.Value);
+
+            if (operation.Target is IFieldReferenceOperation fieldRef
+                && LifetimeContractSemantics.IsCurrentInstanceReference(fieldRef.Instance, ownerType)
+                && candidateFields.Contains(fieldRef.Field)
+                && LifetimeDefaults.IsResourceType(fieldRef.Field.Type, contract)
+                && IsOwnedValue(operation.Value))
+            {
+                OwnedFields.Add(fieldRef.Field);
+                return;
+            }
+
+            if (operation.Target is not IPropertyReferenceOperation propRef
+                || !LifetimeContractSemantics.IsCurrentInstanceReference(propRef.Instance, ownerType)
+                || !candidateAutoProperties.Contains(propRef.Property)
+                || !LifetimeDefaults.IsResourceType(propRef.Property.Type, contract)
                 || !IsOwnedValue(operation.Value))
             {
                 return;
             }
 
-            OwnedFields.Add(field);
+            OwnedProperties.Add(propRef.Property);
         }
 
         /// <summary>
@@ -1072,11 +1164,7 @@ internal static class OwnedMemberLifetimeAnalysis
         public override void VisitFieldInitializer(IFieldInitializerOperation operation)
         {
             base.VisitFieldInitializer(operation);
-            if (LifetimeContractSemantics.GetReferencedParameter(operation.Value) is { } initParam
-                && primaryOwnedParameters.Contains(initParam))
-            {
-                TransferredParameters.Add(initParam);
-            }
+            TrackPrimaryParameterTransfer(operation.Value);
 
             if (!IsOwnedValue(operation.Value))
             {
@@ -1084,6 +1172,20 @@ internal static class OwnedMemberLifetimeAnalysis
             }
 
             OwnedFields.UnionWith(operation.InitializedFields.Where(candidateFields.Contains));
+        }
+
+        /// <inheritdoc />
+        public override void VisitPropertyInitializer(IPropertyInitializerOperation operation)
+        {
+            base.VisitPropertyInitializer(operation);
+            TrackPrimaryParameterTransfer(operation.Value);
+
+            if (!IsOwnedValue(operation.Value))
+            {
+                return;
+            }
+
+            OwnedProperties.UnionWith(operation.InitializedProperties.Where(candidateAutoProperties.Contains));
         }
 
         /// <inheritdoc />
@@ -1099,12 +1201,25 @@ internal static class OwnedMemberLifetimeAnalysis
 
             foreach (var arg in GetReleasedArguments(operation))
             {
-                if (LifetimeContractSemantics.GetReferencedParameter(arg.Value) is { } argParam
-                    && primaryOwnedParameters.Contains(argParam))
+                if (LifetimeContractSemantics.GetReferencedParameter(arg.Value) is not { } argParam
+                    || !primaryOwnedParameters.Contains(argParam))
                 {
-                    TransferredParameters.Add(argParam);
+                    continue;
                 }
+
+                TransferredParameters.Add(argParam);
             }
+        }
+
+        private void TrackPrimaryParameterTransfer(IOperation value)
+        {
+            if (LifetimeContractSemantics.GetReferencedParameter(value) is not { } param
+                || !primaryOwnedParameters.Contains(param))
+            {
+                return;
+            }
+
+            TransferredParameters.Add(param);
         }
 
         private bool IsOwnedValue(IOperation value)
@@ -1116,8 +1231,7 @@ internal static class OwnedMemberLifetimeAnalysis
 
             if (unwrapped is IObjectCreationOperation creation
                 && creation.Type is not null
-                && contract.IsDisposable(creation.Type)
-                && !BuiltInContracts.IsExemptDisposableType(creation.Type))
+                && LifetimeDefaults.IsResourceType(creation.Type, contract))
             {
                 return true;
             }
@@ -1128,7 +1242,13 @@ internal static class OwnedMemberLifetimeAnalysis
             }
 
             var param = LifetimeContractSemantics.GetReferencedParameter(unwrapped);
-            return param is not null && LifetimeContractSemantics.IsTransferredInput(param);
+            if (param is not null && LifetimeContractSemantics.IsTransferredInput(param))
+            {
+                return true;
+            }
+
+            var local = LifetimeContractSemantics.GetReferencedLocal(unwrapped);
+            return local is not null && _ownedLocals.Contains(local);
         }
     }
 }

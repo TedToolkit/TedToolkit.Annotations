@@ -19,24 +19,44 @@ internal static class LifetimeContractValidator
     /// Gets or performs Register.
     /// </summary>
     /// <param name="context">The context.</param>
-    internal static void Register(CompilationStartAnalysisContext context)
+    /// <param name="contract">The compilation's disposal contract.</param>
+    internal static void Register(CompilationStartAnalysisContext context, DisposableContract contract)
     {
         context.RegisterSymbolAction(
-            symbolContext => ValidateSymbol(symbolContext.Symbol, symbolContext.ReportDiagnostic),
+            symbolContext => ValidateSymbol(symbolContext.Symbol, contract, symbolContext.ReportDiagnostic),
+            SymbolKind.NamedType,
             SymbolKind.Field,
             SymbolKind.Method,
             SymbolKind.Parameter,
             SymbolKind.Property);
     }
 
-    private static void ValidateSymbol(ISymbol symbol, Action<Diagnostic> reportDiagnostic)
+    private static void ValidateSymbol(
+        ISymbol symbol,
+        DisposableContract contract,
+        Action<Diagnostic> reportDiagnostic)
     {
+        if (symbol is INamedTypeSymbol namedType)
+        {
+            ValidateNamedType(namedType, reportDiagnostic);
+            return;
+        }
+
         var directAttributes = LifetimeContractSemantics.GetDirectContractAttributes(symbol)
             .Where(LifetimeContractSemantics.IsLifetimeAttribute)
             .ToList();
 
         if (directAttributes.Count == 0)
         {
+            if (symbol is IMethodSymbol unannotatedMethod)
+            {
+                ValidateUnannotatedMethodBorrowReturn(unannotatedMethod, contract, reportDiagnostic);
+            }
+            else if (symbol is IParameterSymbol unannotatedParam)
+            {
+                ValidateUnannotatedOutBorrowParameter(unannotatedParam, contract, reportDiagnostic);
+            }
+
             return;
         }
 
@@ -56,11 +76,11 @@ internal static class LifetimeContractValidator
 
         if (symbol is IMethodSymbol method)
         {
-            ValidateMethod(method, directAttributes, reportDiagnostic);
+            ValidateMethod(method, directAttributes, contract, reportDiagnostic);
         }
         else if (symbol is IParameterSymbol parameter)
         {
-            ValidateParameter(parameter, directAttributes, reportDiagnostic);
+            ValidateParameter(parameter, directAttributes, contract, reportDiagnostic);
         }
         else if (symbol is IPropertySymbol property)
         {
@@ -74,9 +94,75 @@ internal static class LifetimeContractValidator
         CheckInheritanceConflicts(symbol, directAttributes, reportDiagnostic);
     }
 
+    private static void ValidateNamedType(INamedTypeSymbol namedType, Action<Diagnostic> reportDiagnostic)
+    {
+        // Type-level [Borrow] marks a standalone view type; IncludeThis = true has no receiver on a type declaration.
+        foreach (var attr in namedType.GetAttributes())
+        {
+            if (!LifetimeContractSemantics.IsBorrowAttribute(attr))
+            {
+                continue;
+            }
+
+            var spec = LifetimeContractSemantics.ParseBorrowAttribute(attr);
+            if (spec.IncludeThis)
+            {
+                reportDiagnostic(Diagnostic.Create(
+                    LifetimeDiagnostics.InvalidLifetimeContract,
+                    GetLocation(attr, namedType),
+                    namedType.Name));
+            }
+        }
+    }
+
+    private static void ValidateUnannotatedMethodBorrowReturn(
+        IMethodSymbol method,
+        DisposableContract contract,
+        Action<Diagnostic> reportDiagnostic)
+    {
+        // Static methods returning a non-static [Borrow] view type must resolve an unambiguous borrow host.
+        if (method.MethodKind != MethodKind.Ordinary
+            || !method.IsStatic
+            || method.ReturnsVoid
+            || LifetimeContractSemantics.HasOwnedAttribute(method)
+            || !LifetimeDefaults.TryGetTypeBorrowSpec(method.ReturnType, out var typeSpec)
+            || typeSpec.IsStatic
+            || LifetimeDefaults.HasValidBorrowSource(method, typeSpec, contract))
+        {
+            return;
+        }
+
+        reportDiagnostic(Diagnostic.Create(
+            LifetimeDiagnostics.InvalidLifetimeContract,
+            method.Locations[0],
+            method.Name));
+    }
+
+    private static void ValidateUnannotatedOutBorrowParameter(
+        IParameterSymbol parameter,
+        DisposableContract contract,
+        Action<Diagnostic> reportDiagnostic)
+    {
+        // Static methods producing a non-static [Borrow] out parameter must resolve an unambiguous borrow host.
+        if (parameter.RefKind != RefKind.Out
+            || parameter.ContainingSymbol is not IMethodSymbol { IsStatic: true, } method
+            || !LifetimeDefaults.TryGetTypeBorrowSpec(parameter.Type, out var typeSpec)
+            || typeSpec.IsStatic
+            || LifetimeDefaults.HasValidBorrowSource(method, typeSpec, contract))
+        {
+            return;
+        }
+
+        reportDiagnostic(Diagnostic.Create(
+            LifetimeDiagnostics.InvalidLifetimeContract,
+            parameter.Locations[0],
+            parameter.Name));
+    }
+
     private static void ValidateMethod(
         IMethodSymbol method,
         List<AttributeData> directAttributes,
+        DisposableContract contract,
         Action<Diagnostic> reportDiagnostic)
     {
         foreach (var attr in directAttributes)
@@ -103,16 +189,13 @@ internal static class LifetimeContractValidator
                 var invalidIncludeThisOnStatic = spec.IncludeThis && method.IsStatic;
                 var invalidStaticWithBorrowedParams = spec.IsStatic && borrowedInputs.Length > 0;
                 var invalidVoidReturn = method.ReturnsVoid;
-                var missingSourceOnStaticWithParams = method.IsStatic
-                    && !spec.IsStatic
-                    && borrowedInputs.Length == 0
-                    && method.Parameters.Length > 0;
+                var missingOrAmbiguousSource = !LifetimeDefaults.HasValidBorrowSource(method, spec, contract);
 
                 if (invalidStaticThis
                     || invalidIncludeThisOnStatic
                     || invalidStaticWithBorrowedParams
                     || invalidVoidReturn
-                    || missingSourceOnStaticWithParams)
+                    || missingOrAmbiguousSource)
                 {
                     reportDiagnostic(Diagnostic.Create(
                         LifetimeDiagnostics.InvalidLifetimeContract,
@@ -126,6 +209,7 @@ internal static class LifetimeContractValidator
     private static void ValidateParameter(
         IParameterSymbol parameter,
         List<AttributeData> directAttributes,
+        DisposableContract contract,
         Action<Diagnostic> reportDiagnostic)
     {
         var method = parameter.ContainingSymbol as IMethodSymbol;
@@ -185,9 +269,7 @@ internal static class LifetimeContractValidator
                     var invalidOut = (spec.IncludeThis && method?.IsStatic != false)
                         || (spec.IsStatic && borrowedInputs.Length > 0)
                         || (method is { IsStatic: true, }
-                            && !spec.IsStatic
-                            && borrowedInputs.Length == 0
-                            && method.Parameters.Any(p => p.RefKind != RefKind.Out));
+                            && !LifetimeDefaults.HasValidBorrowSource(method, spec, contract));
                     if (invalidOut)
                     {
                         reportDiagnostic(Diagnostic.Create(

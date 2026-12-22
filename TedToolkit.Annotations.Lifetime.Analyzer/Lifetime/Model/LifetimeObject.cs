@@ -27,6 +27,7 @@ internal sealed class LifetimeObject
     /// <param name="isFromAnnotatedOrBuiltIn">Whether the resource originates from an annotated or built-in contract.</param>
     /// <param name="identity">The logical resource identity.</param>
     /// <param name="requiresRelease">Whether leaving scope without release constitutes a leak.</param>
+    /// <param name="releasedByMethodName">Optional instance release method name specified by <c>ReleasedBy</c>.</param>
     internal LifetimeObject(
         ISymbol symbol,
         Location creationLocation,
@@ -35,7 +36,8 @@ internal sealed class LifetimeObject
         bool isStaticBorrow,
         bool isFromAnnotatedOrBuiltIn,
         int identity,
-        bool requiresRelease = true)
+        bool requiresRelease = true,
+        string? releasedByMethodName = null)
     {
         Symbol = symbol;
         CreationLocation = creationLocation;
@@ -45,6 +47,7 @@ internal sealed class LifetimeObject
         IsFromAnnotatedOrBuiltIn = isFromAnnotatedOrBuiltIn;
         Identity = identity;
         RequiresRelease = requiresRelease && !isBorrowed && !isStaticBorrow;
+        ReleasedByMethodName = releasedByMethodName;
         _state = isBorrowed || isStaticBorrow ? LifetimeObjectStateType.BORROWED : LifetimeObjectStateType.OWNED;
     }
 
@@ -58,6 +61,7 @@ internal sealed class LifetimeObject
         IsFromAnnotatedOrBuiltIn = source.IsFromAnnotatedOrBuiltIn;
         Identity = source.Identity;
         RequiresRelease = source.RequiresRelease;
+        ReleasedByMethodName = source.ReleasedByMethodName;
         _state = source._state;
         PendingAsyncDisposeLocation = source.PendingAsyncDisposeLocation;
         IsReleasedByGuaranteedLoop = source.IsReleasedByGuaranteedLoop;
@@ -103,6 +107,11 @@ internal sealed class LifetimeObject
     /// Gets a value indicating whether leaving scope without release constitutes a leak.
     /// </summary>
     internal bool RequiresRelease { get; }
+
+    /// <summary>
+    /// Gets the optional release method name specified via <c>ReleasedBy</c>.
+    /// </summary>
+    internal string? ReleasedByMethodName { get; }
 
     /// <summary>
     /// Gets the location of an unobserved <c>DisposeAsync()</c> call, if any.
@@ -344,6 +353,7 @@ internal sealed class LifetimeObject
             && IsBorrowed == other.IsBorrowed
             && IsStaticBorrow == other.IsStaticBorrow
             && RequiresRelease == other.RequiresRelease
+            && string.Equals(ReleasedByMethodName, other.ReleasedByMethodName, StringComparison.Ordinal)
             && Equals(PendingAsyncDisposeLocation, other.PendingAsyncDisposeLocation)
             && IsReleasedByGuaranteedLoop == other.IsReleasedByGuaranteedLoop
             && BorrowHosts.Count == other.BorrowHosts.Count;

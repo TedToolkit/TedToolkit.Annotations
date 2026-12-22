@@ -263,7 +263,7 @@ internal static class BorrowLifetimeBinder
             return existing;
         }
 
-        var symbol = LifetimeContractSemantics.GetReferencedSymbol(state.Resolve(hostOp));
+        var symbol = LifetimeOperationHelpers.GetReferencedSymbol(state.Resolve(hostOp));
         if (symbol is null)
         {
             return null;

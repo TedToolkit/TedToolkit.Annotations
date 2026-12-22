@@ -207,7 +207,7 @@ internal sealed class LifetimeObjectStore
     /// <returns>The result.</returns>
     internal bool TryResolveLifetimeObject(IOperation? operation, out LifetimeObject lifetimeObject)
     {
-        var symbol = LifetimeContractSemantics.GetReferencedSymbol(Resolve(operation));
+        var symbol = LifetimeOperationHelpers.GetReferencedSymbol(Resolve(operation));
         if (symbol is not null && TryGet(symbol, out lifetimeObject))
         {
             return true;
@@ -253,7 +253,7 @@ internal sealed class LifetimeObjectStore
         if (operation is not IFlowCaptureReferenceOperation captureRef
             || !_captureOrigins.TryGetValue(captureRef.Id, out var origins))
         {
-            var symbol = LifetimeContractSemantics.GetReferencedSymbol(operation);
+            var symbol = LifetimeOperationHelpers.GetReferencedSymbol(operation);
             if (symbol is not null && _objects.TryGetValue(symbol, out var boundList))
             {
                 foreach (var obj in boundList)

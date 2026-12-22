@@ -184,7 +184,7 @@ internal sealed class NllBorrowLiveness
 
             case ISimpleAssignmentOperation assignment:
                 CollectSteps(assignment.Value, steps, livenessGraph);
-                if (LifetimeContractSemantics.GetReferencedSymbol(assignment.Target) is { } targetSym)
+                if (LifetimeOperationHelpers.GetReferencedSymbol(assignment.Target) is { } targetSym)
                 {
                     steps.Add(OperationStep.Kill(assignment, targetSym, assignment.Target.Syntax.GetLocation()));
                 }

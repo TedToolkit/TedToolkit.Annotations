@@ -640,7 +640,7 @@ internal static class LocalLifetimeAnalysis
             if ((!contract.IsSynchronousRelease(operation.TargetMethod)
                     && !contract.IsAsynchronousRelease(operation.TargetMethod)
                     && !LifetimeContractSemantics.IsReleaseMethod(operation.TargetMethod))
-                || !(LifetimeContractSemantics.GetReferencedSymbol(operation.Instance) is { } sym))
+                || !(LifetimeOperationHelpers.GetReferencedSymbol(operation.Instance) is { } sym))
             {
                 return;
             }

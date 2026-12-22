@@ -917,10 +917,11 @@ internal static class OwnedMemberLifetimeAnalysis
                 return;
             }
 
-            var isNullValue = operation.Value.ConstantValue is { HasValue: true, Value: null, };
             if (released.Released.Contains(targetMember))
             {
-                if (!isNullValue)
+                var unwrapped = LifetimeControlFlow.UnwrapConversions(operation.Value);
+                if (unwrapped is not IDefaultValueOperation
+                    && unwrapped?.ConstantValue is not { HasValue: true, Value: null, })
                 {
                     released.Released.Remove(targetMember);
                 }

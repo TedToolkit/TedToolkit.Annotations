@@ -643,4 +643,60 @@ internal sealed class OwnedMemberTests
         await Assert.That(diagnostics.Count(d => d.Id == "TAL013")).IsEqualTo(2);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL012")).IsEqualTo(1);
     }
+
+    /// <summary>
+    /// Gets or performs Should_allow_clearing_released_generic_and_struct_owned_members_with_default.
+    /// </summary>
+    /// <returns>The result.</returns>
+    [Test]
+    public async Task Should_allow_clearing_released_generic_and_struct_owned_members_with_default()
+    {
+        const string validSource = """
+            using System;
+            using System.Threading;
+            using System.Threading.Tasks;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class SyncGuard<T>([Owned] T disposable) : IDisposable where T : IDisposable
+            {
+                [Owned] private T _disposable = disposable;
+                public void Dispose() { _disposable.Dispose(); _disposable = default!; }
+            }
+
+            public sealed class AsyncGuard<T>([Owned] T disposable) : IAsyncDisposable where T : IAsyncDisposable
+            {
+                [Owned] private T _disposable = disposable;
+                public async ValueTask DisposeAsync() { await _disposable.DisposeAsync(); _disposable = default!; }
+            }
+
+            public sealed class StructOwner([Owned] CancellationTokenRegistration reg) : IDisposable
+            {
+                [Owned] private CancellationTokenRegistration _reg = reg;
+                public void Dispose() { _reg.Dispose(); _reg = default; }
+            }
+            """;
+
+        var validDiagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(validSource).ConfigureAwait(false);
+        await Assert.That(validDiagnostics).IsEmpty();
+
+        const string invalidSource = """
+            using System;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class ClearedWithoutRelease<T>([Owned] T d) : IDisposable where T : IDisposable
+            {
+                [Owned] private T _d = d;
+                public void Dispose() => _d = default!;
+            }
+
+            public sealed class ReplacedAfterRelease<T>([Owned] T d, T next) : IDisposable where T : IDisposable
+            {
+                [Owned] private T _d = d;
+                public void Dispose() { _d.Dispose(); _d = next; }
+            }
+            """;
+
+        var invalidDiagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(invalidSource).ConfigureAwait(false);
+        await Assert.That(invalidDiagnostics.Count(d => d.Id == "TAL013")).IsEqualTo(2);
+    }
 }

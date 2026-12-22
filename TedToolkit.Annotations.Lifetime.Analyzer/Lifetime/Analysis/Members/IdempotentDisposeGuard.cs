@@ -61,7 +61,7 @@ internal static class IdempotentDisposeGuard
                 return TryEvaluate(unary.Operand, guardBoolFields, ownerType) is { } inner ? !inner : null;
 
             case IFieldReferenceOperation fieldRef
-                when LifetimeContractSemantics.IsCurrentInstanceReference(fieldRef.Instance, ownerType)
+                when LifetimeOperationHelpers.IsCurrentInstanceReference(fieldRef.Instance, ownerType)
                 && guardBoolFields.Contains(fieldRef.Field):
                 return false;
 
@@ -154,7 +154,7 @@ internal static class IdempotentDisposeGuard
     {
         return LifetimeControlFlow.UnwrapConversions(operation) is IFieldReferenceOperation fieldRef
             && !fieldRef.Field.IsStatic
-            && LifetimeContractSemantics.IsCurrentInstanceReference(fieldRef.Instance, ownerType);
+            && LifetimeOperationHelpers.IsCurrentInstanceReference(fieldRef.Instance, ownerType);
     }
 
     private static bool TryGetIntConstant(IOperation operation, out long value)
@@ -180,7 +180,7 @@ internal static class IdempotentDisposeGuard
             if (operation.Target is not IFieldReferenceOperation fieldRef
                 || fieldRef.Field.IsStatic
                 || fieldRef.Field.Type.SpecialType != SpecialType.System_Boolean
-                || !LifetimeContractSemantics.IsCurrentInstanceReference(fieldRef.Instance, ownerType)
+                || !LifetimeOperationHelpers.IsCurrentInstanceReference(fieldRef.Instance, ownerType)
                 || operation.Value.ConstantValue is not { HasValue: true, Value: bool assigned, })
             {
                 return;

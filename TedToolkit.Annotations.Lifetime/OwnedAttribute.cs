@@ -14,6 +14,14 @@ namespace TedToolkit.Annotations.Lifetime;
 /// An owned value must be released or transferred exactly once. Moving an owned value into an
 /// <see cref="OwnedAttribute"/> target invalidates the previous owner. On delegate parameters,
 /// <see cref="OwnedAttribute"/> indicates that the callback escapes the call and cannot capture short-lived locals.
+/// <para>
+/// By default (without explicit attributes), method returns and non-<c>Try*</c> <see langword="out"/> parameters
+/// of managed resource types transfer ownership (<c>[return: Owned]</c> / <c>[Owned]</c>), <see langword="out"/>
+/// parameters of <see cref="bool"/>-returning <c>Try*</c> or <c>[NotNullWhen(true)]</c> methods default to
+/// <c>[Owned(true)]</c>, a single resource parameter paired with a <c>bool leaveOpen</c> parameter defaults to
+/// <c>[Owned(nameof(leaveOpen), false)]</c>, and <see cref="ReleasedBy"/> automatically links the matching
+/// release method parameter as a <see cref="ReleaseAttribute"/> sink.
+/// </para>
 /// </remarks>
 [AttributeUsage(
     AttributeTargets.Parameter | AttributeTargets.ReturnValue | AttributeTargets.Field | AttributeTargets.Property,

@@ -18,28 +18,28 @@ namespace TedToolkit.Annotations.Analyzer.Lifetime.Contracts;
 internal static class LifetimeContractSemantics
 {
     /// <summary>
-    /// Gets or performs OWNED_ATTRIBUTE_NAME.
+    /// The metadata name of <c>OwnedAttribute</c>.
     /// </summary>
     internal const string OWNED_ATTRIBUTE_NAME = "TedToolkit.Annotations.Lifetime.OwnedAttribute";
 
     /// <summary>
-    /// Gets or performs BORROW_ATTRIBUTE_NAME.
+    /// The metadata name of <c>BorrowAttribute</c>.
     /// </summary>
     internal const string BORROW_ATTRIBUTE_NAME = "TedToolkit.Annotations.Lifetime.BorrowAttribute";
 
     /// <summary>
-    /// Gets or performs RELEASE_ATTRIBUTE_NAME.
+    /// The metadata name of <c>ReleaseAttribute</c>.
     /// </summary>
     internal const string RELEASE_ATTRIBUTE_NAME = "TedToolkit.Annotations.Lifetime.ReleaseAttribute";
 
     /// <summary>
     /// Represents a parsed <c>[Owned]</c> contract.
     /// </summary>
-    /// <param name="hasReturnCondition">The hasReturnCondition.</param>
-    /// <param name="returnValue">The returnValue.</param>
-    /// <param name="conditionParameter">The conditionParameter.</param>
-    /// <param name="expectedValue">The expectedValue.</param>
-    /// <param name="releasedBy">The releasedBy.</param>
+    /// <param name="hasReturnCondition">Whether ownership transfer depends on the method's <see langword="bool"/> return value.</param>
+    /// <param name="returnValue">The return value under which ownership transfers.</param>
+    /// <param name="conditionParameter">The controlling <see langword="bool"/> parameter name, if any.</param>
+    /// <param name="expectedValue">The <paramref name="conditionParameter"/> value that activates ownership transfer.</param>
+    /// <param name="releasedBy">The optional release method name for non-disposable rented resources.</param>
     internal readonly struct OwnedSpec(
         bool hasReturnCondition,
         bool returnValue,
@@ -48,32 +48,32 @@ internal static class LifetimeContractSemantics
         string? releasedBy)
     {
         /// <summary>
-        /// Gets or performs HasReturnCondition.
+        /// Gets a value indicating whether ownership depends on the method's <see langword="bool"/> return value.
         /// </summary>
         internal bool HasReturnCondition { get; } = hasReturnCondition;
 
         /// <summary>
-        /// Gets or performs ReturnValue.
+        /// Gets the <see langword="bool"/> return value that activates ownership transfer.
         /// </summary>
         internal bool ReturnValue { get; } = returnValue;
 
         /// <summary>
-        /// Gets or performs ConditionParameter.
+        /// Gets the controlling <see langword="bool"/> parameter name, if any.
         /// </summary>
         internal string? ConditionParameter { get; } = conditionParameter;
 
         /// <summary>
-        /// Gets or performs ExpectedValue.
+        /// Gets the expected value of <see cref="ConditionParameter"/> that activates ownership transfer.
         /// </summary>
         internal bool ExpectedValue { get; } = expectedValue;
 
         /// <summary>
-        /// Gets or performs ReleasedBy.
+        /// Gets the optional release method name for non-disposable rented resources.
         /// </summary>
         internal string? ReleasedBy { get; } = releasedBy;
 
         /// <summary>
-        /// Gets or performs IsConditional.
+        /// Gets a value indicating whether ownership transfer is conditional on a return value or parameter.
         /// </summary>
         internal bool IsConditional
         {
@@ -103,41 +103,41 @@ internal static class LifetimeContractSemantics
     }
 
     /// <summary>
-    /// Gets or performs HasOwnedAttribute.
+    /// Determines whether <paramref name="symbol"/> carries an explicit or built-in <c>[Owned]</c> contract.
     /// </summary>
     /// <param name="symbol">The symbol.</param>
-    /// <returns>The result.</returns>
+    /// <returns><see langword="true"/> if an <c>[Owned]</c> contract applies.</returns>
     internal static bool HasOwnedAttribute(ISymbol symbol)
     {
         return TryGetOwnedSpec(symbol, out _);
     }
 
     /// <summary>
-    /// Gets or performs HasBorrowAttribute.
+    /// Determines whether <paramref name="symbol"/> carries an explicit or built-in <c>[Borrow]</c> contract.
     /// </summary>
     /// <param name="symbol">The symbol.</param>
-    /// <returns>The result.</returns>
+    /// <returns><see langword="true"/> if a <c>[Borrow]</c> contract applies.</returns>
     internal static bool HasBorrowAttribute(ISymbol symbol)
     {
         return TryGetBorrowSpec(symbol, out _);
     }
 
     /// <summary>
-    /// Gets or performs HasReleaseAttribute.
+    /// Determines whether <paramref name="symbol"/> carries an explicit <c>[Release]</c> attribute.
     /// </summary>
     /// <param name="symbol">The symbol.</param>
-    /// <returns>The result.</returns>
+    /// <returns><see langword="true"/> if <c>[Release]</c> is present.</returns>
     internal static bool HasReleaseAttribute(ISymbol symbol)
     {
         return GetContractAttributes(symbol).Any(IsReleaseAttribute);
     }
 
     /// <summary>
-    /// Gets or performs TryGetOwnedSpec.
+    /// Attempts to resolve an explicit or built-in <c>[Owned]</c> specification on <paramref name="symbol"/>.
     /// </summary>
     /// <param name="symbol">The symbol.</param>
-    /// <param name="spec">The spec.</param>
-    /// <returns>The result.</returns>
+    /// <param name="spec">The resolved specification.</param>
+    /// <returns><see langword="true"/> if an explicit or built-in <c>[Owned]</c> contract applies.</returns>
     internal static bool TryGetOwnedSpec(ISymbol symbol, out OwnedSpec spec)
     {
         var attrs = symbol is IMethodSymbol method
@@ -170,11 +170,55 @@ internal static class LifetimeContractSemantics
     }
 
     /// <summary>
-    /// Gets or performs TryGetBorrowSpec.
+    /// Resolves an <c>[Owned]</c> contract including convention-based defaults (<c>Try*</c> and <c>leaveOpen</c>).
     /// </summary>
     /// <param name="symbol">The symbol.</param>
-    /// <param name="spec">The spec.</param>
+    /// <param name="contract">The disposal contract.</param>
+    /// <param name="spec">The resolved specification.</param>
+    /// <param name="isExplicitOrBuiltIn">Whether the contract comes from an explicit attribute, built-in rule, or <c>[Release]</c> type.</param>
     /// <returns>The result.</returns>
+    internal static bool TryGetEffectiveOwnedSpec(
+        ISymbol symbol,
+        DisposableContract contract,
+        out OwnedSpec spec,
+        out bool isExplicitOrBuiltIn)
+    {
+        if (TryGetOwnedSpec(symbol, out spec))
+        {
+            isExplicitOrBuiltIn = true;
+            return true;
+        }
+
+        if (symbol is IParameterSymbol parameter
+            && !HasBorrowAttribute(parameter)
+            && !HasReleaseAttribute(parameter)
+            && !BuiltInContracts.IsBuiltInBorrowedOutParameter(parameter))
+        {
+            if (LifetimeDefaults.TryGetDefaultTryOutOwnedSpec(parameter, contract, out spec))
+            {
+                isExplicitOrBuiltIn = LifetimeDefaults.HasInstanceReleaseMethod(parameter.Type);
+                return true;
+            }
+
+            if (LifetimeDefaults.TryGetDefaultLeaveOpenCondition(parameter, contract, out var condParam, out var expected))
+            {
+                spec = new(false, false, condParam, expected, null);
+                isExplicitOrBuiltIn = LifetimeDefaults.HasInstanceReleaseMethod(parameter.Type);
+                return true;
+            }
+        }
+
+        isExplicitOrBuiltIn = false;
+        spec = default;
+        return false;
+    }
+
+    /// <summary>
+    /// Attempts to resolve an explicit or built-in <c>[Borrow]</c> specification on <paramref name="symbol"/>.
+    /// </summary>
+    /// <param name="symbol">The symbol.</param>
+    /// <param name="spec">The resolved borrow specification.</param>
+    /// <returns><see langword="true"/> if an explicit or built-in <c>[Borrow]</c> contract applies.</returns>
     internal static bool TryGetBorrowSpec(ISymbol symbol, out BorrowSpec spec)
     {
         var attrs = symbol is IMethodSymbol method
@@ -201,15 +245,66 @@ internal static class LifetimeContractSemantics
             return true;
         }
 
+        if (symbol is IParameterSymbol parameter && BuiltInContracts.IsBuiltInBorrowedOutParameter(parameter))
+        {
+            spec = new(isStatic: false, includeThis: true);
+            return true;
+        }
+
         spec = default;
         return false;
     }
 
     /// <summary>
-    /// Gets or performs IsReleaseMethod.
+    /// Resolves a <c>[Borrow]</c> contract including type-level and default borrow semantics.
+    /// </summary>
+    /// <param name="symbol">The symbol.</param>
+    /// <param name="contract">The disposal contract.</param>
+    /// <param name="spec">The resolved borrow specification.</param>
+    /// <param name="isExplicitOrTypeAnnotated">Whether the contract comes from an explicit attribute, built-in rule, type-level <c>[Borrow]</c>, or <c>[Release]</c> type.</param>
+    /// <returns>The result.</returns>
+    internal static bool TryGetEffectiveBorrowSpec(
+        ISymbol symbol,
+        DisposableContract contract,
+        out BorrowSpec spec,
+        out bool isExplicitOrTypeAnnotated)
+    {
+        if (TryGetBorrowSpec(symbol, out spec))
+        {
+            isExplicitOrTypeAnnotated = true;
+            return true;
+        }
+
+        if (symbol is not IPropertySymbol && HasOwnedAttribute(symbol))
+        {
+            isExplicitOrTypeAnnotated = false;
+            spec = default;
+            return false;
+        }
+
+        switch (symbol)
+        {
+            case IMethodSymbol method:
+                return LifetimeDefaults.TryGetDefaultReturnBorrowSpec(method, contract, out spec, out isExplicitOrTypeAnnotated);
+
+            case IPropertySymbol property:
+                return LifetimeDefaults.TryGetDefaultPropertyBorrowSpec(property, contract, out spec, out isExplicitOrTypeAnnotated);
+
+            case IParameterSymbol parameter:
+                return LifetimeDefaults.TryGetDefaultOutBorrowSpec(parameter, out spec, out isExplicitOrTypeAnnotated);
+
+            default:
+                isExplicitOrTypeAnnotated = false;
+                spec = default;
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// Determines whether <paramref name="method"/> (or an overridden/interface declaration) is marked with <c>[Release]</c>.
     /// </summary>
     /// <param name="method">The method.</param>
-    /// <returns>The result.</returns>
+    /// <returns><see langword="true"/> if <paramref name="method"/> is an instance release hook.</returns>
     internal static bool IsReleaseMethod(IMethodSymbol method)
     {
         if (method.IsStatic || method.MethodKind != MethodKind.Ordinary)
@@ -230,54 +325,58 @@ internal static class LifetimeContractSemantics
     }
 
     /// <summary>
-    /// Gets or performs IsReleaseParameter.
+    /// Determines whether <paramref name="parameter"/> is a terminal release sink (<c>[Release]</c>, built-in, or linked via <c>ReleasedBy</c>).
     /// </summary>
     /// <param name="parameter">The parameter.</param>
-    /// <returns>The result.</returns>
+    /// <returns><see langword="true"/> if passing a resource releases it.</returns>
     internal static bool IsReleaseParameter(IParameterSymbol parameter)
     {
-        return HasReleaseAttribute(parameter) || BuiltInContracts.IsBuiltInReleaseParameter(parameter);
+        return HasReleaseAttribute(parameter)
+            || BuiltInContracts.IsBuiltInReleaseParameter(parameter)
+            || LifetimeDefaults.IsImplicitReleasedByParameter(parameter);
     }
 
     /// <summary>
-    /// Gets or performs IsOwnedField.
+    /// Determines whether <paramref name="field"/> is explicitly marked with <c>[Owned]</c>.
     /// </summary>
     /// <param name="field">The field.</param>
-    /// <returns>The result.</returns>
+    /// <returns><see langword="true"/> if <paramref name="field"/> is an owned field.</returns>
     internal static bool IsOwnedField(IFieldSymbol field)
     {
         return HasOwnedAttribute(field);
     }
 
     /// <summary>
-    /// Gets or performs IsBorrowedField.
+    /// Determines whether <paramref name="field"/> is explicitly marked with <c>[Borrow]</c>.
     /// </summary>
     /// <param name="field">The field.</param>
-    /// <returns>The result.</returns>
+    /// <returns><see langword="true"/> if <paramref name="field"/> is a borrowed field.</returns>
     internal static bool IsBorrowedField(IFieldSymbol field)
     {
         return HasBorrowAttribute(field);
     }
 
     /// <summary>
-    /// Gets or performs IsOwnedProperty.
+    /// Determines whether <paramref name="property"/> is explicitly marked with <c>[Owned]</c>.
     /// </summary>
     /// <param name="property">The property.</param>
-    /// <returns>The result.</returns>
+    /// <returns><see langword="true"/> if <paramref name="property"/> is an owned property.</returns>
     internal static bool IsOwnedProperty(IPropertySymbol property)
     {
         return HasOwnedAttribute(property);
     }
 
     /// <summary>
-    /// Gets or performs IsReturnOwned.
+    /// Determines whether calling <paramref name="method"/> transfers ownership of its return value to the caller.
     /// </summary>
     /// <param name="method">The method.</param>
-    /// <param name="contract">The contract.</param>
-    /// <returns>The result.</returns>
+    /// <param name="contract">The disposal contract.</param>
+    /// <returns><see langword="true"/> if the return value is owned by the caller.</returns>
     internal static bool IsReturnOwned(IMethodSymbol method, DisposableContract contract)
     {
-        if (TryGetBorrowSpec(method, out _))
+        if (TryGetBorrowSpec(method, out _)
+            || LifetimeDefaults.TryGetTypeBorrowSpec(method.ReturnType, out _)
+            || LifetimeDefaults.IsRefStructViewReturn(method, contract))
         {
             return false;
         }
@@ -287,30 +386,25 @@ internal static class LifetimeContractSemantics
             return true;
         }
 
-        if (method.AssociatedSymbol is IPropertySymbol property)
+        if (method.AssociatedSymbol is IPropertySymbol)
         {
             // Property getters borrow by default (even on [Owned] properties) unless explicitly marked [return: Owned].
             return false;
         }
 
-        if (BuiltInContracts.IsExemptDisposableType(method.ReturnType)
-            || BuiltInContracts.IsStaticSentinelMember(method))
-        {
-            return false;
-        }
-
-        return contract.IsDisposable(method.ReturnType);
+        return LifetimeDefaults.IsResourceType(method.ReturnType, contract);
     }
 
     /// <summary>
-    /// Gets or performs IsOutputOwned.
+    /// Determines whether an <see langword="out"/> <paramref name="parameter"/> transfers ownership to the caller.
     /// </summary>
     /// <param name="parameter">The parameter.</param>
-    /// <param name="contract">The contract.</param>
-    /// <returns>The result.</returns>
+    /// <param name="contract">The disposal contract.</param>
+    /// <returns><see langword="true"/> if the <see langword="out"/> parameter produces an owned resource.</returns>
     internal static bool IsOutputOwned(IParameterSymbol parameter, DisposableContract contract)
     {
-        if (TryGetBorrowSpec(parameter, out _))
+        if (TryGetBorrowSpec(parameter, out _)
+            || LifetimeDefaults.TryGetTypeBorrowSpec(parameter.Type, out _))
         {
             return false;
         }
@@ -320,29 +414,29 @@ internal static class LifetimeContractSemantics
             return true;
         }
 
-        if (parameter.RefKind != RefKind.Out || BuiltInContracts.IsExemptDisposableType(parameter.Type))
+        if (parameter.RefKind != RefKind.Out)
         {
             return false;
         }
 
-        return contract.IsDisposable(parameter.Type);
+        return LifetimeDefaults.IsResourceType(parameter.Type, contract);
     }
 
     /// <summary>
-    /// Gets or performs IsTransferredInput.
+    /// Determines whether <paramref name="parameter"/> unconditionally transfers ownership into the callee.
     /// </summary>
     /// <param name="parameter">The parameter.</param>
-    /// <returns>The result.</returns>
+    /// <returns><see langword="true"/> if <paramref name="parameter"/> is unconditionally <c>[Owned]</c>.</returns>
     internal static bool IsTransferredInput(IParameterSymbol parameter)
     {
         return TryGetOwnedSpec(parameter, out var spec) && !spec.IsConditional;
     }
 
     /// <summary>
-    /// Gets or performs IsEscapingDelegateParameter.
+    /// Determines whether a delegate <paramref name="parameter"/> escapes the call and must not capture short-lived locals.
     /// </summary>
     /// <param name="parameter">The parameter.</param>
-    /// <returns>The result.</returns>
+    /// <returns><see langword="true"/> if the callback escapes.</returns>
     internal static bool IsEscapingDelegateParameter(IParameterSymbol parameter)
     {
         if (HasBorrowAttribute(parameter))
@@ -366,14 +460,14 @@ internal static class LifetimeContractSemantics
     }
 
     /// <summary>
-    /// Gets or performs EvaluateParameterCondition.
+    /// Evaluates a constant <see langword="bool"/> condition parameter (e.g., <c>leaveOpen</c>) at a call or creation site.
     /// </summary>
-    /// <param name="invocation">The invocation.</param>
-    /// <param name="creation">The creation.</param>
-    /// <param name="conditionParameterName">The conditionParameterName.</param>
-    /// <param name="expectedValue">The expectedValue.</param>
-    /// <param name="targetMethod">The targetMethod.</param>
-    /// <returns>The result.</returns>
+    /// <param name="invocation">The invocation operation, if any.</param>
+    /// <param name="creation">The object creation operation, if any.</param>
+    /// <param name="conditionParameterName">The controlling <see langword="bool"/> parameter name.</param>
+    /// <param name="expectedValue">The value that activates ownership transfer.</param>
+    /// <param name="targetMethod">The invoked method or constructor.</param>
+    /// <returns><see langword="true"/> if ownership transfers at this call site.</returns>
     internal static bool EvaluateParameterCondition(
         IInvocationOperation? invocation,
         IObjectCreationOperation? creation,
@@ -414,50 +508,50 @@ internal static class LifetimeContractSemantics
     }
 
     /// <summary>
-    /// Gets or performs IsOwnedAttribute.
+    /// Determines whether <paramref name="attribute"/> is <c>OwnedAttribute</c>.
     /// </summary>
     /// <param name="attribute">The attribute.</param>
-    /// <returns>The result.</returns>
+    /// <returns><see langword="true"/> if <paramref name="attribute"/> is <c>OwnedAttribute</c>.</returns>
     internal static bool IsOwnedAttribute(AttributeData attribute)
     {
         return attribute.AttributeClass?.ToDisplayString() == OWNED_ATTRIBUTE_NAME;
     }
 
     /// <summary>
-    /// Gets or performs IsBorrowAttribute.
+    /// Determines whether <paramref name="attribute"/> is <c>BorrowAttribute</c>.
     /// </summary>
     /// <param name="attribute">The attribute.</param>
-    /// <returns>The result.</returns>
+    /// <returns><see langword="true"/> if <paramref name="attribute"/> is <c>BorrowAttribute</c>.</returns>
     internal static bool IsBorrowAttribute(AttributeData attribute)
     {
         return attribute.AttributeClass?.ToDisplayString() == BORROW_ATTRIBUTE_NAME;
     }
 
     /// <summary>
-    /// Gets or performs IsReleaseAttribute.
+    /// Determines whether <paramref name="attribute"/> is <c>ReleaseAttribute</c>.
     /// </summary>
     /// <param name="attribute">The attribute.</param>
-    /// <returns>The result.</returns>
+    /// <returns><see langword="true"/> if <paramref name="attribute"/> is <c>ReleaseAttribute</c>.</returns>
     internal static bool IsReleaseAttribute(AttributeData attribute)
     {
         return attribute.AttributeClass?.ToDisplayString() == RELEASE_ATTRIBUTE_NAME;
     }
 
     /// <summary>
-    /// Gets or performs IsLifetimeAttribute.
+    /// Determines whether <paramref name="attribute"/> is one of the lifetime contract attributes (<c>[Owned]</c>, <c>[Borrow]</c>, or <c>[Release]</c>).
     /// </summary>
     /// <param name="attribute">The attribute.</param>
-    /// <returns>The result.</returns>
+    /// <returns><see langword="true"/> if <paramref name="attribute"/> is a lifetime attribute.</returns>
     internal static bool IsLifetimeAttribute(AttributeData attribute)
     {
         return IsOwnedAttribute(attribute) || IsBorrowAttribute(attribute) || IsReleaseAttribute(attribute);
     }
 
     /// <summary>
-    /// Gets or performs GetDirectContractAttributes.
+    /// Returns the contract attributes declared directly on <paramref name="symbol"/> (or on its return type for non-constructor methods).
     /// </summary>
     /// <param name="symbol">The symbol.</param>
-    /// <returns>The result.</returns>
+    /// <returns>The direct contract attributes.</returns>
     internal static IEnumerable<AttributeData> GetDirectContractAttributes(ISymbol symbol)
     {
         return symbol is IMethodSymbol method && method.MethodKind != MethodKind.Constructor
@@ -466,10 +560,10 @@ internal static class LifetimeContractSemantics
     }
 
     /// <summary>
-    /// Gets or performs GetContractAttributes.
+    /// Enumerates contract attributes on <paramref name="symbol"/> and its overridden or interface declarations.
     /// </summary>
     /// <param name="symbol">The symbol.</param>
-    /// <returns>The result.</returns>
+    /// <returns>The effective contract attributes.</returns>
     internal static IEnumerable<AttributeData> GetContractAttributes(ISymbol symbol)
     {
         foreach (var attribute in symbol.GetAttributes())
@@ -504,10 +598,10 @@ internal static class LifetimeContractSemantics
     }
 
     /// <summary>
-    /// Gets or performs GetReturnAttributes.
+    /// Enumerates return attributes on <paramref name="method"/> and its overridden or interface declarations.
     /// </summary>
     /// <param name="method">The method.</param>
-    /// <returns>The result.</returns>
+    /// <returns>The return attributes.</returns>
     internal static IEnumerable<AttributeData> GetReturnAttributes(IMethodSymbol method)
     {
         foreach (var relatedMethod in GetRelatedMethods(method))
@@ -520,10 +614,10 @@ internal static class LifetimeContractSemantics
     }
 
     /// <summary>
-    /// Gets or performs GetRelatedMethods.
+    /// Enumerates <paramref name="method"/> followed by its overridden base methods and implemented interface methods.
     /// </summary>
     /// <param name="method">The method.</param>
-    /// <returns>The result.</returns>
+    /// <returns>The related methods.</returns>
     internal static IEnumerable<IMethodSymbol> GetRelatedMethods(IMethodSymbol method)
     {
         var seen = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
@@ -556,10 +650,10 @@ internal static class LifetimeContractSemantics
     }
 
     /// <summary>
-    /// Gets or performs GetRelatedProperties.
+    /// Enumerates <paramref name="property"/> followed by its overridden base properties and implemented interface properties.
     /// </summary>
     /// <param name="property">The property.</param>
-    /// <returns>The result.</returns>
+    /// <returns>The related properties.</returns>
     internal static IEnumerable<IPropertySymbol> GetRelatedProperties(IPropertySymbol property)
     {
         var seen = new HashSet<IPropertySymbol>(SymbolEqualityComparer.Default);
@@ -581,174 +675,13 @@ internal static class LifetimeContractSemantics
             foreach (var interfaceProperty in @interface.GetMembers().OfType<IPropertySymbol>())
             {
                 if (property.ContainingType.FindImplementationForInterfaceMember(interfaceProperty) is IPropertySymbol implementation
-                    && SymbolEqualityComparer.Default.Equals(implementation, property)
+                    && IsInOverrideChain(property, implementation)
                     && seen.Add(interfaceProperty))
                 {
                     yield return interfaceProperty;
                 }
             }
         }
-    }
-
-    /// <summary>
-    /// Gets or performs GetReferencedLocal.
-    /// </summary>
-    /// <param name="operation">The operation.</param>
-    /// <returns>The result.</returns>
-    internal static ILocalSymbol? GetReferencedLocal(IOperation? operation)
-    {
-        return operation switch
-        {
-            ILocalReferenceOperation localReference => localReference.Local,
-            IDeclarationExpressionOperation declaration => GetReferencedLocal(declaration.Expression),
-            IConditionalAccessInstanceOperation conditionalAccess =>
-                GetReferencedLocal(GetConditionalAccessReceiver(conditionalAccess)),
-            IConversionOperation conversion => GetReferencedLocal(conversion.Operand),
-            IParenthesizedOperation parenthesized => GetReferencedLocal(parenthesized.Operand),
-            _ => null,
-        };
-    }
-
-    /// <summary>
-    /// Gets or performs GetReferencedSymbol.
-    /// </summary>
-    /// <param name="operation">The operation.</param>
-    /// <returns>The result.</returns>
-    internal static ISymbol? GetReferencedSymbol(IOperation? operation)
-    {
-        return operation switch
-        {
-            ILocalReferenceOperation localReference => localReference.Local,
-            IParameterReferenceOperation parameterReference => parameterReference.Parameter,
-            IDeclarationExpressionOperation declaration => GetReferencedSymbol(declaration.Expression),
-            IConditionalAccessInstanceOperation conditionalAccess =>
-                GetReferencedSymbol(GetConditionalAccessReceiver(conditionalAccess)),
-            IConversionOperation conversion => GetReferencedSymbol(conversion.Operand),
-            IParenthesizedOperation parenthesized => GetReferencedSymbol(parenthesized.Operand),
-            _ => null,
-        };
-    }
-
-    /// <summary>
-    /// Gets or performs GetReferencedField.
-    /// </summary>
-    /// <param name="operation">The operation.</param>
-    /// <returns>The result.</returns>
-    internal static IFieldSymbol? GetReferencedField(IOperation? operation)
-    {
-        return operation switch
-        {
-            IFieldReferenceOperation fieldReference => fieldReference.Field,
-            IConditionalAccessInstanceOperation conditionalAccess =>
-                GetReferencedField(GetConditionalAccessReceiver(conditionalAccess)),
-            IConversionOperation conversion => GetReferencedField(conversion.Operand),
-            IParenthesizedOperation parenthesized => GetReferencedField(parenthesized.Operand),
-            _ => null,
-        };
-    }
-
-    /// <summary>
-    /// Gets or performs GetReferencedProperty.
-    /// </summary>
-    /// <param name="operation">The operation.</param>
-    /// <returns>The result.</returns>
-    internal static IPropertySymbol? GetReferencedProperty(IOperation? operation)
-    {
-        return operation switch
-        {
-            IPropertyReferenceOperation propertyReference => propertyReference.Property,
-            IConditionalAccessInstanceOperation conditionalAccess =>
-                GetReferencedProperty(GetConditionalAccessReceiver(conditionalAccess)),
-            IConversionOperation conversion => GetReferencedProperty(conversion.Operand),
-            IParenthesizedOperation parenthesized => GetReferencedProperty(parenthesized.Operand),
-            _ => null,
-        };
-    }
-
-    /// <summary>
-    /// Gets or performs GetReferencedParameter.
-    /// </summary>
-    /// <param name="operation">The operation.</param>
-    /// <returns>The result.</returns>
-    internal static IParameterSymbol? GetReferencedParameter(IOperation? operation)
-    {
-        return operation switch
-        {
-            IParameterReferenceOperation parameterReference => parameterReference.Parameter,
-            IConversionOperation conversion => GetReferencedParameter(conversion.Operand),
-            IParenthesizedOperation parenthesized => GetReferencedParameter(parenthesized.Operand),
-            _ => null,
-        };
-    }
-
-    /// <summary>
-    /// Gets or performs GetConditionalAccessReceiver.
-    /// </summary>
-    /// <param name="operation">The operation.</param>
-    /// <returns>The result.</returns>
-    internal static IOperation? GetConditionalAccessReceiver(IConditionalAccessInstanceOperation operation)
-    {
-        for (var current = operation.Parent; current is not null; current = current.Parent)
-        {
-            if (current is IConditionalAccessOperation conditionalAccess)
-            {
-                return conditionalAccess.Operation;
-            }
-        }
-
-        return null;
-    }
-
-    /// <summary>
-    /// Gets or performs IsCurrentInstanceReference.
-    /// </summary>
-    /// <param name="operation">The operation.</param>
-    /// <param name="ownerType">The ownerType.</param>
-    /// <returns>The result.</returns>
-    internal static bool IsCurrentInstanceReference(IOperation? operation, INamedTypeSymbol? ownerType)
-    {
-        if (ownerType is null)
-        {
-            return false;
-        }
-
-        return operation switch
-        {
-            null => true,
-            IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance, Type: { } type, } =>
-                SymbolEqualityComparer.Default.Equals(type.OriginalDefinition, ownerType.OriginalDefinition),
-            IConversionOperation conversion => IsCurrentInstanceReference(conversion.Operand, ownerType),
-            _ => false,
-        };
-    }
-
-    /// <summary>
-    /// Gets or performs GetIterationLocals.
-    /// </summary>
-    /// <param name="operation">The operation.</param>
-    /// <returns>The result.</returns>
-    internal static IEnumerable<ILocalSymbol> GetIterationLocals(IForEachLoopOperation operation)
-    {
-        foreach (var iterationLocal in operation.Locals)
-        {
-            yield return iterationLocal;
-        }
-
-        var loopControlLocal = GetIterationLocal(operation.LoopControlVariable);
-        if (loopControlLocal is null
-            || operation.Locals.Contains(loopControlLocal, SymbolEqualityComparer.Default))
-        {
-            yield break;
-        }
-
-        yield return loopControlLocal;
-    }
-
-    private static ILocalSymbol? GetIterationLocal(IOperation operation)
-    {
-        return operation is IVariableDeclaratorOperation { Symbol: ILocalSymbol local, }
-            ? local
-            : GetReferencedLocal(operation);
     }
 
     private static OwnedSpec ParseOwnedAttribute(AttributeData attr)
@@ -783,7 +716,12 @@ internal static class LifetimeContractSemantics
         return new(hasReturnCond, returnVal, condParam, expectedVal, releasedBy);
     }
 
-    private static BorrowSpec ParseBorrowAttribute(AttributeData attr)
+    /// <summary>
+    /// Parses a <see cref="BorrowSpec"/> from a <c>[Borrow]</c> attribute.
+    /// </summary>
+    /// <param name="attr">The attribute data.</param>
+    /// <returns>The parsed specification.</returns>
+    internal static BorrowSpec ParseBorrowAttribute(AttributeData attr)
     {
         var isStatic = false;
         var includeThis = false;
@@ -805,6 +743,19 @@ internal static class LifetimeContractSemantics
     private static bool IsInOverrideChain(IMethodSymbol method, IMethodSymbol candidate)
     {
         for (var current = method; current is not null; current = current.OverriddenMethod)
+        {
+            if (SymbolEqualityComparer.Default.Equals(current, candidate))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsInOverrideChain(IPropertySymbol property, IPropertySymbol candidate)
+    {
+        for (var current = property; current is not null; current = current.OverriddenProperty)
         {
             if (SymbolEqualityComparer.Default.Equals(current, candidate))
             {

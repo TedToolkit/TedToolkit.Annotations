@@ -16,6 +16,43 @@ dotnet add package TedToolkit.Annotations.Lifetime
 
 Analysis is enabled by default in `balanced` mode. No separate analyzer package is required.
 
+## Defaults & Lifetime Elision
+
+You rarely need to annotate every member. `TedToolkit.Annotations.Lifetime` infers contracts from **type classification** and **declaration shape**, so you only write attributes when overriding a default or resolving ambiguity.
+
+### Type Categories
+
+1. **Resource types**: `IDisposable`, `IAsyncDisposable` (excluding `Task` / `Task<T>`), or any type declaring an instance `[Release]` method (such as `Close()`).
+2. **Borrow view types**: any `class`, `struct`, or `interface` annotated with `[Borrow]`.
+3. **Ordinary types**: regular GC types (no default lifetime tracking unless explicitly annotated).
+
+### Default Behavior When Unannotated
+
+| Position | Default behavior | Equivalent attribute | When to annotate explicitly |
+| --- | --- | --- | --- |
+| **Method return** (resource type) | Transfers ownership to caller | `[return: Owned]` | Returning a non-owning view (`[return: Borrow]` or `[return: Borrow(Static = true)]`) |
+| **Method return** (`[Borrow]` type, `ref struct` on a resource type, or non-resource return with `[Borrow]` input) | Borrows from resolved host | `[return: Borrow]` | Adding `this` alongside `[Borrow]` inputs (`IncludeThis = true`) or marking `Static = true` |
+| **Instance property / external field read** (resource, `[Borrow]`, or `ref struct` on resource) | Borrows `this` / receiver | `[Borrow]` | Factory-like property returning fresh ownership (`[return: Owned]`) |
+| **Static property / static field** (resource or `[Borrow]` type) | Process-wide static borrow | `[Borrow(Static = true)]` | — |
+| **Normal parameter** (resource type or delegate) | Scoped borrow (caller keeps ownership; delegate may capture locals) | `[Borrow]` (scoped) | Taking ownership or escaping callback (`[Owned]`), terminal sink (`[Release]`), or disambiguating multi-source borrow (`[Borrow]`) |
+| **`out` parameter** (`bool Try*(...)` or `[NotNullWhen(true)]` / `[MaybeNullWhen(false)]` resource) | Transfers ownership only when returning `true` | `[Owned(true)]` | Returning a borrow (`[Borrow]`); standard collection `TryGetValue`/`TryPeek` already default to `[Borrow]` |
+| **`out` parameter** (other resource methods) | Unconditional ownership transfer | `[Owned]` | Returning a borrow (`[Borrow]`) |
+| **`out` parameter** (`[Borrow]` type) | Borrows from resolved host | `[Borrow]` | Setting `IncludeThis = true` or `Static = true` |
+| **`leaveOpen` parameter** (ctor or factory with 1 resource param + `bool leaveOpen`) | Transfers when `leaveOpen == false`, borrows when `true` | `[Owned(nameof(leaveOpen), false)]` | Different parameter name or inverted boolean meaning |
+| **Instance fields & auto-properties** (resource type) | Inferred `[Owned]` if assigned an owned value in initializers, ctors, or methods; non-owning if only assigned from normal parameters (e.g. DI) | Member `[Owned]` / `[Borrow]` | Public writable property accepting external ownership (`[Owned]`), or opting out of inference (`[Borrow]`) |
+| **`ReleasedBy` target** (`[return: Owned(ReleasedBy = nameof(Return))]`) | Matching parameter on `Return(...)` (or instance method) acts as `[Release]` | `[Release]` on target | — |
+
+### Borrow Source Elision
+
+When a member produces a borrow (via `[return: Borrow]`, `[Borrow] out`, or a `[Borrow]` view type) without explicit `[Borrow]` input parameters:
+
+1. **Instance member**: binds to `this`.
+2. **Parameterless `static` member** (or `out`-only `static` method): treated as `Static = true`.
+3. **`static` method or constructor with 1 candidate host parameter**: automatically binds to that parameter (Tier 1: resource or `[Borrow]` type; Tier 2: array, `ref struct`, generic type parameter, `Memory<T>` / `ReadOnlyMemory<T>`, or non-`string`/`object`/`Type` reference type).
+4. **`static` method with 0 or 2+ candidate host parameters**: reports `TAL014` so you explicitly mark `Static = true` or `[Borrow]` on the intended source parameter(s).
+
+> Explicit attributes that match the defaults are always valid and are useful when documenting public APIs or targeting `annotated_only` mode.
+
 ## Core Scenarios & Examples
 
 ### 1. Affine Ownership, Moves, and `using` Lock-In (`[Owned]`)
@@ -56,13 +93,11 @@ using TedToolkit.Annotations.Lifetime;
 
 public sealed class RaiiGuard<T> : IDisposable where T : IDisposable
 {
-    [Owned]
-    private T _value;
+    private T _value; // Inferred [Owned] from constructor assignment.
 
     internal RaiiGuard([Owned] T value) => _value = value;
 
-    // Instance members without [Borrow] parameters default to borrowing `this`.
-    [Borrow]
+    // Resource-type instance properties default to borrowing `this`.
     public T Value => _value;
 
     public void Dispose() => _value.Dispose();
@@ -78,9 +113,10 @@ void NllExample([Owned] RaiiGuard<MemoryStream> guard)
 }
 ```
 
-Bind non-disposable views, transitive borrows, primary-constructor wrappers, owned-wrapper factories, multi-source borrows, or static shared resources cleanly by annotating parameters directly (no `nameof` strings):
+Use type-level `[Borrow]` on non-disposable view types to eliminate per-method annotations, and use explicit `[Borrow]` / `IncludeThis = true` / `Static = true` when disambiguating multi-source or key-only static factories:
 
 ```csharp
+[Borrow]
 public sealed class ReadOnlyView { }
 
 public sealed class DisposableReader([Borrow] Stream stream) : IDisposable
@@ -99,8 +135,8 @@ public sealed class ViewHost : IDisposable
 
 public static class Views
 {
-    [return: Borrow]
-    public static ReadOnlyView Slice([Borrow] byte[] buffer) => new();
+    // Single candidate input: elides [Borrow] on `buffer` and `return`.
+    public static ReadOnlyView Slice(byte[] buffer, int start) => new();
 
     [return: Borrow]
     public static MemoryStream Pick([Borrow] MemoryStream a, [Borrow] MemoryStream b) => a;
@@ -137,10 +173,13 @@ public static class StreamOps
 
 ### 4. Conditional Ownership (`Try*` and `leaveOpen`)
 
+`bool Try*(out Resource?)` (or `[NotNullWhen(true)]`) defaults to `[Owned(true)]`, and a single resource parameter paired with `bool leaveOpen` defaults to `[Owned(nameof(leaveOpen), false)]`. Annotate explicitly only when overriding the convention:
+
 ```csharp
 public sealed class Factory
 {
-    public bool TryOpen([Owned(true)] out FileStream? stream)
+    // Defaults to [Owned(true)] without needing an attribute.
+    public bool TryOpen(out FileStream? stream)
     {
         stream = File.OpenRead("data.bin");
         return true;
@@ -149,14 +188,16 @@ public sealed class Factory
 
 public sealed class Wrapper : IDisposable
 {
-    // Takes ownership when leaveOpen == false; borrows stream when leaveOpen == true.
-    public Wrapper([Owned(nameof(leaveOpen), false)] Stream stream, bool leaveOpen = false) { }
+    // Defaults to [Owned(nameof(leaveOpen), false)]: owns when false, borrows when true.
+    public Wrapper(Stream stream, bool leaveOpen = false) { }
 
     public void Dispose() { }
 }
 ```
 
 ### 5. Non-Disposable Rent/Release and Cross-Assembly `[Release]` Hooks
+
+Marking an instance method with `[Release]` makes the declaring type a managed resource type with the same defaults as `IDisposable`. With `ReleasedBy`, the target release method parameter is linked automatically:
 
 ```csharp
 public abstract class GuardBase : IDisposable
@@ -172,7 +213,8 @@ public sealed class BufferPool
     [return: Owned(ReleasedBy = nameof(Return))]
     public byte[] Rent(int size) => new byte[size];
 
-    public void Return([Release] byte[] array)
+    // Automatically treated as a [Release] sink via ReleasedBy.
+    public void Return(byte[] array)
     {
         // Terminal sink: no leak warning inside Return.
     }
@@ -200,8 +242,8 @@ Control analyzer strictness per-file or globally in `.editorconfig`:
 tedtoolkit_lifetime_mode = balanced # disabled | annotated_only | balanced | strict
 ```
 
-- `balanced` (default): Analyzes local/member lifetimes with built-in BCL contracts (`Task` exemption, `StreamReader`/`BinaryReader` `leaveOpen`, `ArrayPool<T>.Rent`/`Return`, `CancellationTokenSource.Token`, `IMemoryOwner<T>.Memory`, `Task.Run` / event `+=`).
-- `annotated_only`: Checks only resources involving explicit lifetime annotations or built-in contracts for gradual adoption.
+- `balanced` (default): Analyzes local/member lifetimes with defaults, elision, and built-in BCL contracts (`Task` exemption, `StreamReader`/`BinaryReader` `leaveOpen`, custom `leaveOpen`/`Try*` conventions, collection `TryGetValue`/`TryPeek`, `ArrayPool<T>.Rent`/`Return`, `CancellationTokenSource.Token`, `IMemoryOwner<T>.Memory`, `ref struct` views on resource types, `Task.Run` / event `+=`).
+- `annotated_only`: Checks only resources involving explicit lifetime attributes (`[Owned]`, `[Borrow]` including type-level `[Borrow]`, `[Release]` including `[Release]`-method types) or built-in contracts for gradual adoption.
 - `strict`: Enforces full analysis without conservative fallbacks.
 - `disabled`: Disables lifetime diagnostics.
 

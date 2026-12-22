@@ -88,7 +88,7 @@ internal static class LocalFunctionReleaseAnalysis
             if ((contract.IsSynchronousRelease(operation.TargetMethod)
                     || contract.IsAsynchronousRelease(operation.TargetMethod)
                     || LifetimeContractSemantics.IsReleaseMethod(operation.TargetMethod))
-                && LifetimeContractSemantics.GetReferencedLocal(operation.Instance) is { } instanceLocal)
+                && LifetimeOperationHelpers.GetReferencedLocal(operation.Instance) is { } instanceLocal)
             {
                 released.Add(instanceLocal);
             }
@@ -98,7 +98,7 @@ internal static class LocalFunctionReleaseAnalysis
                 if (arg.Parameter is not null
                     && (LifetimeContractSemantics.IsTransferredInput(arg.Parameter)
                         || LifetimeContractSemantics.IsReleaseParameter(arg.Parameter))
-                    && LifetimeContractSemantics.GetReferencedLocal(arg.Value) is { } argLocal)
+                    && LifetimeOperationHelpers.GetReferencedLocal(arg.Value) is { } argLocal)
                 {
                     released.Add(argLocal);
                 }

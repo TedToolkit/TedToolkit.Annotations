@@ -108,7 +108,7 @@ public sealed class LifetimeAnalyzer : DiagnosticAnalyzer
             }
         });
 
-        LifetimeContractValidator.Register(context);
+        LifetimeContractValidator.Register(context, contract);
         OwnedMemberLifetimeAnalysis.Register(context, contract);
     }
 }

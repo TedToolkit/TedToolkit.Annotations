@@ -38,6 +38,27 @@ internal static class BuiltInContracts
     };
 
     /// <summary>
+    /// Read-only collection lookups (<c>TryGetValue</c> / <c>TryPeek</c>) borrow from the collection rather than transferring ownership;
+    /// removal methods (<c>TryRemove</c> / <c>TryDequeue</c> / <c>TryPop</c>) are intentionally excluded so they still transfer ownership.
+    /// </summary>
+    private static readonly HashSet<string> _borrowedOutLookupTypes = new(StringComparer.Ordinal)
+    {
+        "System.Collections.Generic.IDictionary`2",
+        "System.Collections.Generic.IReadOnlyDictionary`2",
+        "System.Collections.Generic.Dictionary`2",
+        "System.Collections.Concurrent.ConcurrentDictionary`2",
+        "System.Collections.Generic.SortedDictionary`2",
+        "System.Collections.Generic.SortedList`2",
+        "System.Collections.Immutable.IImmutableDictionary`2",
+        "System.Collections.Immutable.ImmutableDictionary`2",
+        "System.Collections.Immutable.ImmutableSortedDictionary`2",
+        "System.Collections.Generic.Queue`1",
+        "System.Collections.Generic.Stack`1",
+        "System.Collections.Concurrent.ConcurrentQueue`1",
+        "System.Collections.Concurrent.ConcurrentStack`1",
+    };
+
+    /// <summary>
     /// Determines whether a type is exempt from local disposable tracking (such as <see cref="Task"/>).
     /// </summary>
     /// <param name="type">The type.</param>
@@ -158,6 +179,34 @@ internal static class BuiltInContracts
             || (ownerName == "System.Threading.Timer"
                 && method.MethodKind == MethodKind.Constructor
                 && parameter.Ordinal == 0);
+    }
+
+    /// <summary>
+    /// Determines whether an <see langword="out"/> parameter is a non-owning collection lookup (e.g. <c>TryGetValue</c> or <c>TryPeek</c>).
+    /// </summary>
+    /// <param name="parameter">The parameter.</param>
+    /// <returns>The result.</returns>
+    internal static bool IsBuiltInBorrowedOutParameter(IParameterSymbol parameter)
+    {
+        if (parameter.RefKind != RefKind.Out || parameter.ContainingSymbol is not IMethodSymbol method)
+        {
+            return false;
+        }
+
+        foreach (var related in LifetimeContractSemantics.GetRelatedMethods(method))
+        {
+            if (related.Name is not ("TryGetValue" or "TryPeek") || related.ContainingType is not { } owner)
+            {
+                continue;
+            }
+
+            if (_borrowedOutLookupTypes.Contains(GetMetadataFullName(owner.OriginalDefinition)))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>

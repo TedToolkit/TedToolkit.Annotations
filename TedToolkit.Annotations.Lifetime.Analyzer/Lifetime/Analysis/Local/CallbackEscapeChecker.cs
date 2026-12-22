@@ -51,7 +51,7 @@ internal static class CallbackEscapeChecker
                 return;
             }
 
-            var instanceSymbol = LifetimeContractSemantics.GetReferencedSymbol(state.Resolve(methodRef.Instance));
+            var instanceSymbol = LifetimeOperationHelpers.GetReferencedSymbol(state.Resolve(methodRef.Instance));
             if (instanceSymbol is not null)
             {
                 ReportIfShortLived(

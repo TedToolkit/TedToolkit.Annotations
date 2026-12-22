@@ -27,6 +27,7 @@ internal static class BorrowLifetimeBinder
     /// <param name="targetSymbol">The target variable symbol.</param>
     /// <param name="creation">The object creation operation.</param>
     /// <param name="creationLocation">The creation source location.</param>
+    /// <param name="contract">The compilation's disposal contract.</param>
     /// <param name="state">The current lifetime object store.</param>
     /// <param name="created">The created lifetime object when matched.</param>
     /// <returns><see langword="true"/> when the construction creates a conditional borrow wrapper.</returns>
@@ -34,6 +35,7 @@ internal static class BorrowLifetimeBinder
         ISymbol targetSymbol,
         IObjectCreationOperation creation,
         Location creationLocation,
+        DisposableContract contract,
         LifetimeObjectStore state,
         out LifetimeObject created)
     {
@@ -50,7 +52,7 @@ internal static class BorrowLifetimeBinder
                 continue;
             }
 
-            if (LifetimeContractSemantics.TryGetOwnedSpec(arg.Parameter, out var ownedSpec)
+            if (LifetimeContractSemantics.TryGetEffectiveOwnedSpec(arg.Parameter, contract, out var ownedSpec, out var isExplicitOrBuiltIn)
                 && ownedSpec.ConditionParameter is not null
                 && !LifetimeContractSemantics.EvaluateParameterCondition(
                     invocation: null,
@@ -67,10 +69,12 @@ internal static class BorrowLifetimeBinder
                     creation.Constructor,
                     creation.Arguments,
                     instance: null,
+                    contract,
                     state,
                     isConditionalBorrow: true,
                     isOwnedWrapper: true,
-                    explicitSourceParameters: [arg.Parameter,]);
+                    explicitSourceParameters: [arg.Parameter,],
+                    isAnnotatedOverride: isExplicitOrBuiltIn);
                 return true;
             }
         }
@@ -89,10 +93,12 @@ internal static class BorrowLifetimeBinder
     /// <param name="method">The method or constructor supplying named parameters, if any.</param>
     /// <param name="arguments">The call arguments.</param>
     /// <param name="instance">The receiver instance expression, if any.</param>
+    /// <param name="contract">The compilation's disposal contract.</param>
     /// <param name="state">The current lifetime object store.</param>
     /// <param name="isConditionalBorrow">Whether this borrow arises from a conditional <c>leaveOpen</c> contract.</param>
     /// <param name="isOwnedWrapper">Whether the created object itself requires disposal.</param>
     /// <param name="explicitSourceParameters">Optional explicit source parameters (e.g., for conditional <c>leaveOpen</c>).</param>
+    /// <param name="isAnnotatedOverride">Optional override for whether the borrow counts as annotated in <c>annotated_only</c> mode.</param>
     /// <returns>The created <see cref="LifetimeObject"/>.</returns>
     internal static LifetimeObject CreateBorrowObject(
         ISymbol targetSymbol,
@@ -102,16 +108,18 @@ internal static class BorrowLifetimeBinder
         IMethodSymbol? method,
         in ImmutableArray<IArgumentOperation> arguments,
         IOperation? instance,
+        DisposableContract contract,
         LifetimeObjectStore state,
         bool isConditionalBorrow = false,
         bool isOwnedWrapper = false,
-        in ImmutableArray<IParameterSymbol> explicitSourceParameters = default)
+        in ImmutableArray<IParameterSymbol> explicitSourceParameters = default,
+        bool? isAnnotatedOverride = null)
     {
         var borrowedParams = explicitSourceParameters;
         if (borrowedParams.IsDefault)
         {
             borrowedParams = method is not null
-                ? LifetimeContractSemantics.GetBorrowedInputParameters(method)
+                ? LifetimeDefaults.ResolveBorrowSourceParameters(method, contract, out _)
                 : ImmutableArray<IParameterSymbol>.Empty;
         }
 
@@ -127,16 +135,18 @@ internal static class BorrowLifetimeBinder
         var isStatic = spec.IsStatic
             || annotatedSymbol is IPropertySymbol { IsStatic: true, }
             || annotatedSymbol is IFieldSymbol { IsStatic: true, }
-            || annotatedSymbol is IMethodSymbol { IsStatic: true, Parameters.Length: 0, }
+            || (annotatedSymbol is IMethodSymbol { IsStatic: true, } staticMethod
+                && !staticMethod.Parameters.Any(p => p.RefKind != RefKind.Out))
             || (annotatedSymbol is IParameterSymbol { RefKind: RefKind.Out, }
                 && method is { IsStatic: true, }
                 && method.Parameters.All(p => p.RefKind == RefKind.Out));
 
-        var isAnnotated = isConditionalBorrow
-            || borrowedParams.Length > 0
-            || LifetimeContractSemantics.HasBorrowAttribute(annotatedSymbol)
-            || BuiltInContracts.IsBuiltInThisBorrow(annotatedSymbol)
-            || BuiltInContracts.IsStaticSentinelMember(annotatedSymbol);
+        var isAnnotated = isAnnotatedOverride
+            ?? (isConditionalBorrow
+                || borrowedParams.Length > 0
+                || LifetimeContractSemantics.HasBorrowAttribute(annotatedSymbol)
+                || BuiltInContracts.IsBuiltInThisBorrow(annotatedSymbol)
+                || BuiltInContracts.IsStaticSentinelMember(annotatedSymbol));
 
         var borrowObj = state.Create(
             targetSymbol,
@@ -253,7 +263,7 @@ internal static class BorrowLifetimeBinder
             return existing;
         }
 
-        var symbol = LifetimeContractSemantics.GetReferencedSymbol(state.Resolve(hostOp));
+        var symbol = LifetimeOperationHelpers.GetReferencedSymbol(state.Resolve(hostOp));
         if (symbol is null)
         {
             return null;

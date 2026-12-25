@@ -59,7 +59,6 @@ internal static class LocalLifetimeAnalysis
         }
 
         var localFunctionReleases = LocalFunctionReleaseAnalysis.Analyze(graph, contract, cancellationToken);
-        var guaranteedReleaseSymbols = CollectGuaranteedReleaseSymbols(graph, contract);
         var usingLocals = CollectUsingLocals(root);
 
         AnalyzeGraph(
@@ -70,7 +69,6 @@ internal static class LocalLifetimeAnalysis
             usingLocals,
             localFunctionReleases,
             owningMethod,
-            guaranteedReleaseSymbols,
             cancellationToken);
 
         AnalyzeNestedGraphs(
@@ -102,7 +100,6 @@ internal static class LocalLifetimeAnalysis
                 usingLocals,
                 localFunctionReleases,
                 childSymbol,
-                new(SymbolEqualityComparer.Default),
                 cancellationToken);
             AnalyzeNestedGraphs(
                 childGraph,
@@ -171,7 +168,6 @@ internal static class LocalLifetimeAnalysis
         HashSet<ISymbol> usingLocals,
         IReadOnlyDictionary<IMethodSymbol, HashSet<ILocalSymbol>> localFunctionReleases,
         IMethodSymbol? owningMethod,
-        HashSet<ISymbol> guaranteedReleaseSymbols,
         CancellationToken cancellationToken)
     {
         var successors = LifetimeControlFlow.BuildSuccessors(graph);
@@ -180,7 +176,7 @@ internal static class LocalLifetimeAnalysis
         var inputs = LifetimeControlFlow.RunWorklist(
             graph,
             successors,
-            CreateInitialState(usingLocals, owningMethod, guaranteedReleaseSymbols, contract),
+            CreateInitialState(usingLocals, owningMethod, contract),
             state => state.Clone(),
             LifetimeObjectStore.Merge,
             (a, b) => a.HasSameState(b),
@@ -248,10 +244,10 @@ internal static class LocalLifetimeAnalysis
                 cancellationToken);
 
             if (block.FallThroughSuccessor?.Semantics == ControlFlowBranchSemantics.Throw
-                && !IsInsideTryWithCatch(block))
+                && !IsInsideTryWithCatch(block, graph))
             {
                 var throwState = output.Clone();
-                foreach (var finallyRegion in GetEnclosingFinallyRegions(block))
+                foreach (var finallyRegion in GetEnclosingFinallyRegions(block, graph))
                 {
                     throwState = ExecuteFinallyRegion(
                         graph,
@@ -281,9 +277,11 @@ internal static class LocalLifetimeAnalysis
         }
     }
 
-    private static IEnumerable<ControlFlowRegion> GetEnclosingFinallyRegions(BasicBlock block)
+    private static IEnumerable<ControlFlowRegion> GetEnclosingFinallyRegions(BasicBlock block, ControlFlowGraph graph)
     {
-        for (var region = block.EnclosingRegion; region is not null; region = region.EnclosingRegion)
+        for (var region = block.EnclosingRegion;
+            region is not null && !ReferenceEquals(region, graph.Root) && region.Kind != ControlFlowRegionKind.Root;
+            region = region.EnclosingRegion)
         {
             if (region.Kind == ControlFlowRegionKind.Try
                 && region.EnclosingRegion is { Kind: ControlFlowRegionKind.TryAndFinally, } tryFinally)
@@ -299,9 +297,11 @@ internal static class LocalLifetimeAnalysis
         }
     }
 
-    private static bool IsInsideTryWithCatch(BasicBlock block)
+    private static bool IsInsideTryWithCatch(BasicBlock block, ControlFlowGraph graph)
     {
-        for (var region = block.EnclosingRegion; region is not null; region = region.EnclosingRegion)
+        for (var region = block.EnclosingRegion;
+            region is not null && !ReferenceEquals(region, graph.Root) && region.Kind != ControlFlowRegionKind.Root;
+            region = region.EnclosingRegion)
         {
             if (region.Kind == ControlFlowRegionKind.Try
                 && region.EnclosingRegion?.Kind == ControlFlowRegionKind.TryAndCatch)
@@ -325,13 +325,47 @@ internal static class LocalLifetimeAnalysis
         IMethodSymbol? owningMethod,
         CancellationToken cancellationToken)
     {
+        if (region.FirstBlockOrdinal < 0
+            || region.LastBlockOrdinal < region.FirstBlockOrdinal
+            || region.LastBlockOrdinal >= graph.Blocks.Length)
+        {
+            return entryState;
+        }
+
         var regionInputs = new Dictionary<int, LifetimeObjectStore>() { [region.FirstBlockOrdinal] = entryState, };
         var pending = new Queue<int>();
         pending.Enqueue(region.FirstBlockOrdinal);
+        LifetimeObjectStore? exitMerged = null;
+
+        void MergeSehExit(BasicBlock block, bool isConditional, LifetimeObjectStore output)
+        {
+            var exitState = output;
+            if (block.BranchValue is not null)
+            {
+                if (isConditional)
+                {
+                    var branchTaken = block.ConditionKind == ControlFlowConditionKind.WhenTrue;
+                    exitState = LocalLifetimeWalker.ApplyTryEdge(block.BranchValue, branchTaken, output, contract);
+                }
+                else if (block.ConditionalSuccessor is not null
+                    && block.ConditionalSuccessor.Semantics != ControlFlowBranchSemantics.StructuredExceptionHandling)
+                {
+                    var branchTaken = block.ConditionKind == ControlFlowConditionKind.WhenFalse;
+                    exitState = LocalLifetimeWalker.ApplyTryEdge(block.BranchValue, branchTaken, output, contract);
+                }
+            }
+
+            exitMerged = exitMerged is null ? exitState.Clone() : LifetimeObjectStore.Merge(exitMerged, exitState);
+        }
 
         while (pending.Count > 0)
         {
             var ordinal = pending.Dequeue();
+            if (ordinal < 0 || ordinal >= graph.Blocks.Length)
+            {
+                continue;
+            }
+
             var block = graph.Blocks[ordinal];
             var output = ProcessBlock(
                 block,
@@ -344,6 +378,16 @@ internal static class LocalLifetimeAnalysis
                 owningMethod,
                 graph,
                 cancellationToken);
+
+            if (block.FallThroughSuccessor?.Semantics == ControlFlowBranchSemantics.StructuredExceptionHandling)
+            {
+                MergeSehExit(block, isConditional: false, output);
+            }
+
+            if (block.ConditionalSuccessor?.Semantics == ControlFlowBranchSemantics.StructuredExceptionHandling)
+            {
+                MergeSehExit(block, isConditional: true, output);
+            }
 
             foreach (var succ in successors[ordinal])
             {
@@ -368,6 +412,11 @@ internal static class LocalLifetimeAnalysis
                     }
                 }
             }
+        }
+
+        if (exitMerged is not null)
+        {
+            return exitMerged;
         }
 
         if (!regionInputs.TryGetValue(region.LastBlockOrdinal, out var lastInput))
@@ -445,10 +494,9 @@ internal static class LocalLifetimeAnalysis
     private static LifetimeObjectStore CreateInitialState(
         HashSet<ISymbol> usingLocals,
         IMethodSymbol? owningMethod,
-        HashSet<ISymbol> guaranteedReleaseSymbols,
         DisposableContract contract)
     {
-        var store = new LifetimeObjectStore(usingLocals, guaranteedReleaseSymbols);
+        var store = new LifetimeObjectStore(usingLocals);
         if (owningMethod is null)
         {
             return store;
@@ -522,42 +570,6 @@ internal static class LocalLifetimeAnalysis
         return collector.Locals;
     }
 
-    private static HashSet<ISymbol> CollectGuaranteedReleaseSymbols(ControlFlowGraph graph, DisposableContract contract)
-    {
-        var result = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
-        foreach (var block in graph.Blocks)
-        {
-            foreach (var op in block.Operations)
-            {
-                if (op is ILoopOperation { LoopKind: LoopKind.For or LoopKind.While, } loop
-                    && IsGuaranteedToExecuteOnce(loop))
-                {
-                    var collector = new GuaranteedReleaseCollector(contract);
-                    collector.Visit(loop.Body);
-                    result.UnionWith(collector.Released);
-                }
-            }
-        }
-
-        return result;
-    }
-
-    private static bool IsGuaranteedToExecuteOnce(ILoopOperation loop)
-    {
-        if (loop is IWhileLoopOperation { ConditionIsTop: false, })
-        {
-            return true;
-        }
-
-        if (loop is IWhileLoopOperation { Condition.ConstantValue: { HasValue: true, Value: true, }, }
-            || loop is IForLoopOperation { Condition.ConstantValue: { HasValue: true, Value: true, }, })
-        {
-            return true;
-        }
-
-        return false;
-    }
-
     /// <summary>
     /// Gets or performs UsingLocalCollector.
     /// </summary>
@@ -616,36 +628,6 @@ internal static class LocalLifetimeAnalysis
                     Locals.Add(declarator.Symbol);
                     break;
             }
-        }
-    }
-
-    /// <summary>
-    /// Gets or performs GuaranteedReleaseCollector.
-    /// </summary>
-    /// <param name="contract">The contract.</param>
-    private sealed class GuaranteedReleaseCollector(DisposableContract contract) : OperationWalker
-    {
-        /// <summary>
-        /// Gets or performs Released.
-        /// </summary>
-        internal HashSet<ISymbol> Released { get; } = new(SymbolEqualityComparer.Default);
-
-        /// <summary>
-        /// Gets or performs VisitInvocation.
-        /// </summary>
-        /// <param name="operation">The operation.</param>
-        public override void VisitInvocation(IInvocationOperation operation)
-        {
-            base.VisitInvocation(operation);
-            if ((!contract.IsSynchronousRelease(operation.TargetMethod)
-                    && !contract.IsAsynchronousRelease(operation.TargetMethod)
-                    && !LifetimeContractSemantics.IsReleaseMethod(operation.TargetMethod))
-                || !(LifetimeOperationHelpers.GetReferencedSymbol(operation.Instance) is { } sym))
-            {
-                return;
-            }
-
-            Released.Add(sym);
         }
     }
 

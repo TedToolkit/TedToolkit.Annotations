@@ -64,7 +64,6 @@ internal sealed class LifetimeObject
         ReleasedByMethodName = source.ReleasedByMethodName;
         _state = source._state;
         PendingAsyncDisposeLocation = source.PendingAsyncDisposeLocation;
-        IsReleasedByGuaranteedLoop = source.IsReleasedByGuaranteedLoop;
         BorrowHosts.AddRange(source.BorrowHosts);
     }
 
@@ -117,11 +116,6 @@ internal sealed class LifetimeObject
     /// Gets the location of an unobserved <c>DisposeAsync()</c> call, if any.
     /// </summary>
     internal Location? PendingAsyncDisposeLocation { get; private set; }
-
-    /// <summary>
-    /// Gets a value indicating whether a guaranteed loop releases this resource.
-    /// </summary>
-    internal bool IsReleasedByGuaranteedLoop { get; private set; }
 
     /// <summary>
     /// Gets the host identities that this borrow depends on (empty for owned or static borrows).
@@ -235,10 +229,10 @@ internal sealed class LifetimeObject
     }
 
     /// <summary>
-    /// Gets or performs Move.
+    /// Validates whether this resource can be moved without mutating its state.
     /// </summary>
-    /// <returns>The result.</returns>
-    internal LifetimeTransitionResultType Move()
+    /// <returns>The validation result.</returns>
+    internal LifetimeTransitionResultType ValidateMove()
     {
         if (IsBorrowed || IsStaticBorrow)
         {
@@ -258,6 +252,21 @@ internal sealed class LifetimeObject
         if (_state == LifetimeObjectStateType.RELEASED)
         {
             return LifetimeTransitionResultType.RELEASED;
+        }
+
+        return LifetimeTransitionResultType.SUCCEEDED;
+    }
+
+    /// <summary>
+    /// Gets or performs Move.
+    /// </summary>
+    /// <returns>The result.</returns>
+    internal LifetimeTransitionResultType Move()
+    {
+        var validation = ValidateMove();
+        if (validation != LifetimeTransitionResultType.SUCCEEDED)
+        {
+            return validation;
         }
 
         _state = (_state & ~LifetimeObjectStateType.OWNED) | LifetimeObjectStateType.MOVED;
@@ -290,7 +299,6 @@ internal sealed class LifetimeObject
             || IsBorrowed
             || IsStaticBorrow
             || IsUsing
-            || IsReleasedByGuaranteedLoop
             || (_state & LifetimeObjectStateType.OWNED) == 0)
         {
             return LifetimeTransitionResultType.SUCCEEDED;
@@ -333,7 +341,6 @@ internal sealed class LifetimeObject
         _state |= other._state;
         IsUsing &= other.IsUsing;
         PendingAsyncDisposeLocation ??= other.PendingAsyncDisposeLocation;
-        IsReleasedByGuaranteedLoop |= other.IsReleasedByGuaranteedLoop;
         foreach (var host in other.BorrowHosts)
         {
             AddBorrowHost(host.HostIdentity, host.HostSymbol, host.HostIsLocal, host.BorrowLocation);
@@ -355,7 +362,6 @@ internal sealed class LifetimeObject
             && RequiresRelease == other.RequiresRelease
             && string.Equals(ReleasedByMethodName, other.ReleasedByMethodName, StringComparison.Ordinal)
             && Equals(PendingAsyncDisposeLocation, other.PendingAsyncDisposeLocation)
-            && IsReleasedByGuaranteedLoop == other.IsReleasedByGuaranteedLoop
             && BorrowHosts.Count == other.BorrowHosts.Count;
     }
 

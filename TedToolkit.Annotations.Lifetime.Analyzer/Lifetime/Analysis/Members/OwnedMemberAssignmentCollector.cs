@@ -147,7 +147,8 @@ internal sealed class OwnedMemberAssignmentCollector(
         }
 
         if (!LifetimeOperationHelpers.IsInterlockedExchange(operation)
-            && !LifetimeOperationHelpers.IsInterlockedCompareExchange(operation))
+            && !LifetimeOperationHelpers.IsInterlockedCompareExchange(operation)
+            && !LifetimeOperationHelpers.IsVolatileWrite(operation))
         {
             return;
         }

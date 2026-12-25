@@ -232,6 +232,35 @@ internal static class BuiltInContracts
     }
 
     /// <summary>
+    /// Determines whether a method is a built-in DI service resolution method whose returned instance is borrowed from the container/scope.
+    /// </summary>
+    /// <param name="method">The method.</param>
+    /// <returns><see langword="true"/> if the method returns a container-managed borrow.</returns>
+    internal static bool IsBuiltInBorrowedReturnMethod(IMethodSymbol method)
+    {
+        foreach (var related in LifetimeContractSemantics.GetRelatedMethods(method))
+        {
+            if (related.ContainingType is not { } owner)
+            {
+                continue;
+            }
+
+            var ownerName = GetMetadataFullName(owner.OriginalDefinition);
+            if ((ownerName == "System.IServiceProvider" && related.Name == "GetService")
+                || (ownerName == "Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions"
+                    && related.Name is "GetService" or "GetRequiredService")
+                || (ownerName is "Microsoft.Extensions.DependencyInjection.ServiceProviderKeyedServiceExtensions"
+                    or "Microsoft.Extensions.DependencyInjection.IKeyedServiceProvider"
+                    && related.Name is "GetKeyedService" or "GetRequiredKeyedService"))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Gets or performs GetMetadataFullName.
     /// </summary>
     /// <param name="type">The type.</param>

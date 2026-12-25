@@ -254,4 +254,30 @@ internal static class LifetimeOperationHelpers
         return operation is IDefaultValueOperation
             || operation?.ConstantValue is { HasValue: true, Value: null, };
     }
+
+    /// <summary>
+    /// Determines whether <paramref name="invocation"/> is a call to <c>System.Threading.Volatile.Read</c>.
+    /// </summary>
+    /// <param name="invocation">The invocation operation.</param>
+    /// <returns><see langword="true"/> if the call is <c>Volatile.Read</c>.</returns>
+    internal static bool IsVolatileRead(IInvocationOperation invocation)
+    {
+        return invocation.TargetMethod.Name == "Read"
+            && invocation.TargetMethod.ContainingType?.Name == "Volatile"
+            && invocation.TargetMethod.ContainingType.ContainingNamespace?.ToDisplayString() == "System.Threading"
+            && invocation.Arguments.Length == 1;
+    }
+
+    /// <summary>
+    /// Determines whether <paramref name="invocation"/> is a call to <c>System.Threading.Volatile.Write</c>.
+    /// </summary>
+    /// <param name="invocation">The invocation operation.</param>
+    /// <returns><see langword="true"/> if the call is <c>Volatile.Write</c>.</returns>
+    internal static bool IsVolatileWrite(IInvocationOperation invocation)
+    {
+        return invocation.TargetMethod.Name == "Write"
+            && invocation.TargetMethod.ContainingType?.Name == "Volatile"
+            && invocation.TargetMethod.ContainingType.ContainingNamespace?.ToDisplayString() == "System.Threading"
+            && invocation.Arguments.Length == 2;
+    }
 }

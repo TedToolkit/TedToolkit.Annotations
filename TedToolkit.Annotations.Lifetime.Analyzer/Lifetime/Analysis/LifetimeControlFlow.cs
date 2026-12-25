@@ -48,6 +48,12 @@ internal static class LifetimeControlFlow
             return false;
         }
 
+        if (block.ConditionalSuccessor.Destination?.Ordinal == block.FallThroughSuccessor?.Destination?.Ordinal)
+        {
+            branchTaken = false;
+            return false;
+        }
+
         if (block.ConditionalSuccessor.Destination?.Ordinal == successor)
         {
             branchTaken = block.ConditionKind == ControlFlowConditionKind.WhenTrue;

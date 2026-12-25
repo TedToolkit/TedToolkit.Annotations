@@ -417,7 +417,7 @@ internal sealed class LifetimeIssue29RegressionTests
                         return existing.Length;
                     }
 
-                    return candidate.Length;
+                    return _cached?.Length ?? 0;
                 }
 
                 public long GetOrCreatePatternValid()
@@ -429,7 +429,7 @@ internal sealed class LifetimeIssue29RegressionTests
                         return existing.Length;
                     }
 
-                    return candidate.Length;
+                    return _cached?.Length ?? 0;
                 }
 
                 public void ConditionalDrain(MemoryStream expected)
@@ -502,5 +502,253 @@ internal sealed class LifetimeIssue29RegressionTests
         await Assert.That(diagnostics.Count(d => d.Id == "TAL008")).IsEqualTo(1);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL001")).IsEqualTo(0);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL003")).IsEqualTo(0);
+    }
+
+    /// <summary>
+    /// Verifies return-expression uses (<c>TAL002</c>/<c>TAL003</c>), empty <c>if</c> branches,
+    /// <c>finally</c> conditional exception paths, <c>Volatile.Read</c>/<c>Write</c>,
+    /// local/<c>ref</c> <c>Interlocked.Exchange</c>, <c>[Borrow]</c> field hosts,
+    /// <c>IServiceProvider</c> borrows, and multi-branch <c>await using</c>.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_cover_follow_up_bug_fixes()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using System.Threading;
+            using System.Threading.Tasks;
+            using TedToolkit.Annotations.Lifetime;
+
+            namespace Microsoft.Extensions.DependencyInjection
+            {
+                public interface IServiceScope : IDisposable
+                {
+                    IServiceProvider ServiceProvider { get; }
+                }
+
+                public static class ServiceProviderServiceExtensions
+                {
+                    public static T GetRequiredService<T>(this IServiceProvider provider) where T : notnull
+                        => throw new NotSupportedException();
+                }
+            }
+
+            public sealed class Sink
+            {
+                public void Take([Owned] MemoryStream stream) => stream.Dispose();
+            }
+
+            public sealed class BorrowHost : IDisposable
+            {
+                [Borrow]
+                public MemoryStream? BorrowedField;
+
+                public void Dispose() { }
+            }
+
+            public sealed class VolatileHolder : IDisposable
+            {
+                [Owned]
+                private MemoryStream? _current;
+
+                public void Rotate()
+                {
+                    var candidate = new MemoryStream();
+                    Volatile.Read(ref _current)?.Dispose();
+                    Volatile.Write(ref _current, candidate);
+                }
+
+                public void OverwriteWithoutDispose()
+                {
+                    Volatile.Write(ref _current, new MemoryStream());
+                }
+
+                public void Dispose() => Volatile.Read(ref _current)?.Dispose();
+            }
+
+            public sealed class EmptyIfMemberOwner : IDisposable
+            {
+                [Owned]
+                private MemoryStream? _s = new();
+
+                public void Dispose()
+                {
+                    if (_s is null)
+                    {
+                    }
+                }
+            }
+
+            public sealed class StaticBorrowInterlockedHolder
+            {
+                [Borrow]
+                private static MemoryStream? _shared;
+
+                [return: Borrow]
+                public MemoryStream? SwapStatic([Borrow] MemoryStream? next)
+                {
+                    var prev = Interlocked.Exchange(ref _shared, next);
+                    _ = Task.Run(() => _ = prev?.Length);
+                    return prev;
+                }
+            }
+
+            public sealed class CasEmptyIfLeak : IDisposable
+            {
+                [Owned]
+                private MemoryStream? _cached;
+
+                public void EmptyIfBodyLeak()
+                {
+                    var candidate = new MemoryStream();
+                    if (Interlocked.CompareExchange(ref _cached, candidate, null) is not null)
+                    {
+                    }
+                }
+
+                public void Dispose() => Interlocked.Exchange(ref _cached, null)?.Dispose();
+            }
+
+            public sealed class C
+            {
+                public long ReturnUseAfterDispose()
+                {
+                    var ms = new MemoryStream();
+                    ms.Dispose();
+                    return ms.Length;
+                }
+
+                public long ReturnUseAfterMove(Sink sink)
+                {
+                    var ms = new MemoryStream();
+                    sink.Take(ms);
+                    return ms.Length;
+                }
+
+                public void EmptyIfNullLeak()
+                {
+                    var ms = new MemoryStream();
+                    if (ms is null)
+                    {
+                    }
+                }
+
+                public void FinallyConditionalOnThrow(bool bad, bool flag)
+                {
+                    var ok = new MemoryStream();
+                    try
+                    {
+                        if (bad)
+                        {
+                            throw new InvalidOperationException();
+                        }
+                    }
+                    finally
+                    {
+                        if (ok is not null)
+                        {
+                            ok.Dispose();
+                        }
+                    }
+
+                    var okNullCond = new MemoryStream();
+                    try
+                    {
+                        if (bad)
+                        {
+                            throw new InvalidOperationException();
+                        }
+                    }
+                    finally
+                    {
+                        okNullCond?.Dispose();
+                    }
+
+                    var leaky = new MemoryStream();
+                    try
+                    {
+                        if (bad)
+                        {
+                            throw new InvalidOperationException();
+                        }
+                    }
+                    finally
+                    {
+                        if (flag)
+                        {
+                            leaky.Dispose();
+                        }
+                    }
+                }
+
+                public void InterlockedLocalAndRef([Owned] ref MemoryStream ownedRef)
+                {
+                    var local = new MemoryStream();
+                    var next = new MemoryStream();
+                    var prev = Interlocked.Exchange(ref local, next);
+                    prev.Dispose();
+                    Interlocked.Exchange(ref local, null)?.Dispose();
+
+                    var replacement = new MemoryStream();
+                    var oldRef = Interlocked.Exchange(ref ownedRef, replacement);
+                    oldRef.Dispose();
+
+                    using var lockedNext = new MemoryStream();
+                    Interlocked.Exchange(ref local, lockedNext)?.Dispose();
+                }
+
+                public void InterlockedExternalBorrowFieldHostViolation()
+                {
+                    var holder = new BorrowHost();
+                    var borrowed = Interlocked.Exchange(ref holder.BorrowedField, null);
+                    holder.Dispose();
+                    _ = borrowed?.Length;
+                }
+
+                public void ServiceProviderResolution(
+                    IServiceProvider provider,
+                    [Owned] Microsoft.Extensions.DependencyInjection.IServiceScope scope)
+                {
+                    var ok = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions
+                        .GetRequiredService<MemoryStream>(provider);
+                    _ = ok.Length;
+
+                    var badDispose = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions
+                        .GetRequiredService<MemoryStream>(provider);
+                    badDispose.Dispose();
+
+                    MemoryStream escaped;
+                    using (scope)
+                    {
+                        escaped = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions
+                            .GetRequiredService<MemoryStream>(scope.ServiceProvider);
+                    }
+
+                    _ = escaped.Length;
+                }
+
+                public async Task MultiBranchAwaitUsingAsync(bool flag)
+                {
+                    var a = new MemoryStream();
+                    var b = new MemoryStream();
+                    await using ((flag ? a : b).ConfigureAwait(false))
+                    {
+                    }
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL002")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL003")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(3);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL006")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL008")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL009")).IsEqualTo(2);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL010")).IsEqualTo(0);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL011")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL013")).IsEqualTo(1);
     }
 }

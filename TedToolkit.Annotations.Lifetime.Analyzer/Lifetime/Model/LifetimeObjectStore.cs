@@ -37,13 +37,11 @@ internal sealed class LifetimeObjectStore
 
     private readonly HashSet<ISymbol> _usingSymbols;
 
-    private readonly HashSet<ISymbol> _guaranteedReleaseSymbols;
-
     /// <summary>
     /// Initializes a new instance of the <see cref="LifetimeObjectStore"/> class.
     /// </summary>
     internal LifetimeObjectStore()
-        : this(new(), new(SymbolEqualityComparer.Default), new(SymbolEqualityComparer.Default))
+        : this(new(), new(SymbolEqualityComparer.Default))
     {
     }
 
@@ -51,22 +49,17 @@ internal sealed class LifetimeObjectStore
     /// Initializes a new instance of the <see cref="LifetimeObjectStore"/> class.
     /// </summary>
     /// <param name="usingSymbols">The usingSymbols.</param>
-    /// <param name="guaranteedReleaseSymbols">The guaranteedReleaseSymbols.</param>
-    internal LifetimeObjectStore(
-        HashSet<ISymbol> usingSymbols,
-        HashSet<ISymbol> guaranteedReleaseSymbols)
-        : this(new(), usingSymbols, guaranteedReleaseSymbols)
+    internal LifetimeObjectStore(HashSet<ISymbol> usingSymbols)
+        : this(new(), usingSymbols)
     {
     }
 
     private LifetimeObjectStore(
         IdentityProvider identities,
-        HashSet<ISymbol> usingSymbols,
-        HashSet<ISymbol> guaranteedReleaseSymbols)
+        HashSet<ISymbol> usingSymbols)
     {
         _identities = identities;
         _usingSymbols = usingSymbols;
-        _guaranteedReleaseSymbols = guaranteedReleaseSymbols;
     }
 
     /// <summary>
@@ -101,7 +94,7 @@ internal sealed class LifetimeObjectStore
         bool requiresRelease = true,
         string? releasedByMethodName = null)
     {
-        var resource = new LifetimeObject(
+        return new(
             symbol,
             creationLocation,
             isUsing,
@@ -111,12 +104,6 @@ internal sealed class LifetimeObjectStore
             _identities.GetIdentity(creationLocation),
             requiresRelease,
             releasedByMethodName);
-        if (_guaranteedReleaseSymbols.Contains(symbol))
-        {
-            _identities.MarkGuaranteedRelease(resource.Identity);
-        }
-
-        return resource;
     }
 
     /// <summary>
@@ -468,22 +455,12 @@ internal sealed class LifetimeObjectStore
     }
 
     /// <summary>
-    /// Determines whether a guaranteed loop releases <paramref name="resource"/>.
-    /// </summary>
-    /// <param name="resource">The resource.</param>
-    /// <returns>The result.</returns>
-    internal bool IsGuaranteedReleased(LifetimeObject resource)
-    {
-        return _identities.IsGuaranteedReleased(resource.Identity);
-    }
-
-    /// <summary>
     /// Gets or performs Clone.
     /// </summary>
     /// <returns>The result.</returns>
     internal LifetimeObjectStore Clone()
     {
-        var clone = new LifetimeObjectStore(_identities, _usingSymbols, _guaranteedReleaseSymbols);
+        var clone = new LifetimeObjectStore(_identities, _usingSymbols);
         foreach (var resource in _allObjects.Values)
         {
             clone._allObjects.Add(resource.Identity, resource.Clone());
@@ -509,16 +486,8 @@ internal sealed class LifetimeObjectStore
             clone._asyncDisposeResults.Add(pair.Key, clone._allObjects[pair.Value.Identity]);
         }
 
-        foreach (var pair in _casBySymbol)
-        {
-            clone._casBySymbol.Add(pair.Key, pair.Value);
-        }
-
-        foreach (var pair in _casByOperation)
-        {
-            clone._casByOperation.Add(pair.Key, pair.Value);
-        }
-
+        CopyDictionary(_casBySymbol, clone._casBySymbol);
+        CopyDictionary(_casByOperation, clone._casByOperation);
         return clone;
     }
 
@@ -532,10 +501,7 @@ internal sealed class LifetimeObjectStore
         if (_objects.Count != other._objects.Count
             || _allObjects.Count != other._allObjects.Count
             || _captureOrigins.Count != other._captureOrigins.Count
-            || _capturedObjectIdentities.Count != other._capturedObjectIdentities.Count
-            || _asyncDisposeResults.Count != other._asyncDisposeResults.Count
-            || _casBySymbol.Count != other._casBySymbol.Count
-            || _casByOperation.Count != other._casByOperation.Count)
+            || _capturedObjectIdentities.Count != other._capturedObjectIdentities.Count)
         {
             return false;
         }
@@ -561,15 +527,9 @@ internal sealed class LifetimeObjectStore
                 other._capturedObjectIdentities.TryGetValue(pair.Key, out var otherIds)
                 && pair.Value.Count == otherIds.Count
                 && pair.Value.SequenceEqual(otherIds))
-            && _asyncDisposeResults.All(pair =>
-                other._asyncDisposeResults.TryGetValue(pair.Key, out var otherResource)
-                && pair.Value.Identity == otherResource.Identity)
-            && _casBySymbol.All(pair =>
-                other._casBySymbol.TryGetValue(pair.Key, out var otherCas)
-                && pair.Value.Equals(otherCas))
-            && _casByOperation.All(pair =>
-                other._casByOperation.TryGetValue(pair.Key, out var otherCas)
-                && pair.Value.Equals(otherCas));
+            && DictionaryEquals(_asyncDisposeResults, other._asyncDisposeResults, (a, b) => a.Identity == b.Identity)
+            && DictionaryEquals(_casBySymbol, other._casBySymbol, (a, b) => a.Equals(b))
+            && DictionaryEquals(_casByOperation, other._casByOperation, (a, b) => a.Equals(b));
     }
 
     /// <summary>
@@ -585,10 +545,7 @@ internal sealed class LifetimeObjectStore
         _asyncDisposeResults.Clear();
         _casBySymbol.Clear();
         _casByOperation.Clear();
-        foreach (var pair in source._allObjects)
-        {
-            _allObjects.Add(pair.Key, pair.Value);
-        }
+        CopyDictionary(source._allObjects, _allObjects);
 
         foreach (var pair in source._objects)
         {
@@ -605,20 +562,9 @@ internal sealed class LifetimeObjectStore
             _capturedObjectIdentities.Add(pair.Key, [.. pair.Value,]);
         }
 
-        foreach (var pair in source._asyncDisposeResults)
-        {
-            _asyncDisposeResults.Add(pair.Key, pair.Value);
-        }
-
-        foreach (var pair in source._casBySymbol)
-        {
-            _casBySymbol.Add(pair.Key, pair.Value);
-        }
-
-        foreach (var pair in source._casByOperation)
-        {
-            _casByOperation.Add(pair.Key, pair.Value);
-        }
+        CopyDictionary(source._asyncDisposeResults, _asyncDisposeResults);
+        CopyDictionary(source._casBySymbol, _casBySymbol);
+        CopyDictionary(source._casByOperation, _casByOperation);
     }
 
     /// <summary>
@@ -702,59 +648,73 @@ internal sealed class LifetimeObjectStore
             }
         }
 
-        foreach (var pair in second._asyncDisposeResults)
-        {
-            if (first._asyncDisposeResults.TryGetValue(pair.Key, out var firstResource)
-                && firstResource.Identity == pair.Value.Identity)
-            {
-                merged._asyncDisposeResults[pair.Key] = merged._allObjects[pair.Value.Identity];
-            }
-            else
-            {
-                merged._asyncDisposeResults.Remove(pair.Key);
-            }
-        }
-
-        foreach (var local in first._asyncDisposeResults.Keys.Where(local => !second._asyncDisposeResults.ContainsKey(local)).ToList())
-        {
-            merged._asyncDisposeResults.Remove(local);
-        }
-
-        foreach (var pair in second._casBySymbol)
-        {
-            if (first._casBySymbol.TryGetValue(pair.Key, out var firstCas) && firstCas.Equals(pair.Value))
-            {
-                merged._casBySymbol[pair.Key] = pair.Value;
-            }
-            else
-            {
-                merged._casBySymbol.Remove(pair.Key);
-            }
-        }
-
-        foreach (var sym in first._casBySymbol.Keys.Where(sym => !second._casBySymbol.ContainsKey(sym)).ToList())
-        {
-            merged._casBySymbol.Remove(sym);
-        }
-
-        foreach (var pair in second._casByOperation)
-        {
-            if (first._casByOperation.TryGetValue(pair.Key, out var firstCas) && firstCas.Equals(pair.Value))
-            {
-                merged._casByOperation[pair.Key] = pair.Value;
-            }
-            else
-            {
-                merged._casByOperation.Remove(pair.Key);
-            }
-        }
-
-        foreach (var op in first._casByOperation.Keys.Where(op => !second._casByOperation.ContainsKey(op)).ToList())
-        {
-            merged._casByOperation.Remove(op);
-        }
+        IntersectDictionary(
+            merged._asyncDisposeResults,
+            first._asyncDisposeResults,
+            second._asyncDisposeResults,
+            (a, b) => a.Identity == b.Identity,
+            v => merged._allObjects[v.Identity]);
+        IntersectDictionary(
+            merged._casBySymbol,
+            first._casBySymbol,
+            second._casBySymbol,
+            (a, b) => a.Equals(b),
+            v => v);
+        IntersectDictionary(
+            merged._casByOperation,
+            first._casByOperation,
+            second._casByOperation,
+            (a, b) => a.Equals(b),
+            v => v);
 
         return merged;
+    }
+
+    private static void CopyDictionary<TKey, TValue>(
+        Dictionary<TKey, TValue> source,
+        Dictionary<TKey, TValue> target)
+        where TKey : notnull
+    {
+        foreach (var pair in source)
+        {
+            target.Add(pair.Key, pair.Value);
+        }
+    }
+
+    private static bool DictionaryEquals<TKey, TValue>(
+        Dictionary<TKey, TValue> first,
+        Dictionary<TKey, TValue> second,
+        Func<TValue, TValue, bool> valueEquals)
+        where TKey : notnull
+    {
+        return first.Count == second.Count
+            && first.All(pair => second.TryGetValue(pair.Key, out var otherValue) && valueEquals(pair.Value, otherValue));
+    }
+
+    private static void IntersectDictionary<TKey, TValue>(
+        Dictionary<TKey, TValue> merged,
+        Dictionary<TKey, TValue> first,
+        Dictionary<TKey, TValue> second,
+        Func<TValue, TValue, bool> valueEquals,
+        Func<TValue, TValue> project)
+        where TKey : notnull
+    {
+        foreach (var pair in second)
+        {
+            if (first.TryGetValue(pair.Key, out var firstValue) && valueEquals(firstValue, pair.Value))
+            {
+                merged[pair.Key] = project(pair.Value);
+            }
+            else
+            {
+                merged.Remove(pair.Key);
+            }
+        }
+
+        foreach (var key in first.Keys.Where(key => !second.ContainsKey(key)).ToList())
+        {
+            merged.Remove(key);
+        }
     }
 
     private static bool ReferencesSameLifetimeObject(
@@ -787,8 +747,6 @@ internal sealed class LifetimeObjectStore
     {
         private readonly Dictionary<(SyntaxTree? Tree, TextSpan Span), int> _identities = [];
 
-        private readonly HashSet<int> _guaranteedReleaseIdentities = [];
-
         /// <summary>
         /// Gets or performs GetIdentity.
         /// </summary>
@@ -805,25 +763,6 @@ internal sealed class LifetimeObjectStore
             identity = _identities.Count + 1;
             _identities.Add(key, identity);
             return identity;
-        }
-
-        /// <summary>
-        /// Gets or performs MarkGuaranteedRelease.
-        /// </summary>
-        /// <param name="identity">The identity.</param>
-        internal void MarkGuaranteedRelease(int identity)
-        {
-            _guaranteedReleaseIdentities.Add(identity);
-        }
-
-        /// <summary>
-        /// Gets or performs IsGuaranteedReleased.
-        /// </summary>
-        /// <param name="identity">The identity.</param>
-        /// <returns>The result.</returns>
-        internal bool IsGuaranteedReleased(int identity)
-        {
-            return _guaranteedReleaseIdentities.Contains(identity);
         }
     }
 

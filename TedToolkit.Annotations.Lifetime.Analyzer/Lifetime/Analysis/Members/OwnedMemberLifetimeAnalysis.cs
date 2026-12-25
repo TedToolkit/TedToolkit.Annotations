@@ -127,8 +127,9 @@ internal static class OwnedMemberLifetimeAnalysis
                     out member);
 
             case IInvocationOperation invocation when
-                LifetimeOperationHelpers.IsInterlockedExchange(invocation)
-                && LifetimeOperationHelpers.IsNullOrDefaultOperation(invocation.Arguments[1].Value):
+                (LifetimeOperationHelpers.IsInterlockedExchange(invocation)
+                    && LifetimeOperationHelpers.IsNullOrDefaultOperation(invocation.Arguments[1].Value))
+                || LifetimeOperationHelpers.IsVolatileRead(invocation):
                 return TryGetCurrentInstanceMember(invocation.Arguments[0].Value, ownerType, out member);
 
             case IInvocationOperation invocation when

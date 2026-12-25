@@ -245,6 +245,13 @@ internal static class LifetimeContractSemantics
             return true;
         }
 
+        if (symbol is IMethodSymbol borrowedReturnMethod
+            && BuiltInContracts.IsBuiltInBorrowedReturnMethod(borrowedReturnMethod))
+        {
+            spec = new(isStatic: false, includeThis: !borrowedReturnMethod.IsStatic);
+            return true;
+        }
+
         if (symbol is IParameterSymbol parameter && BuiltInContracts.IsBuiltInBorrowedOutParameter(parameter))
         {
             spec = new(

@@ -242,7 +242,7 @@ Control analyzer strictness per-file or globally in `.editorconfig`:
 tedtoolkit_lifetime_mode = balanced # disabled | annotated_only | balanced | strict
 ```
 
-- `balanced` (default): Analyzes local/member lifetimes with defaults, elision, and built-in BCL contracts (`Task` exemption, `StreamReader`/`BinaryReader` `leaveOpen`, custom `leaveOpen`/`Try*` conventions, collection `TryGetValue`/`TryPeek` and `WeakReference<T>.TryGetTarget`, `await using (x.ConfigureAwait(false))`, `Interlocked.Exchange`/`CompareExchange` ownership transfers, `ArrayPool<T>.Rent`/`Return`, `CancellationTokenSource.Token`, `IMemoryOwner<T>.Memory`, `ref struct` views on resource types, `Task.Run` / event `+=`).
+- `balanced` (default): Analyzes local/member lifetimes with defaults, elision, and built-in BCL contracts (`Task` exemption, `StreamReader`/`BinaryReader` `leaveOpen`, custom `leaveOpen`/`Try*` conventions, collection `TryGetValue`/`TryPeek` and `WeakReference<T>.TryGetTarget`, `IServiceProvider.GetService`/`GetRequiredService`, `await using (x.ConfigureAwait(false))`, `Interlocked.Exchange`/`CompareExchange` and `Volatile.Read`/`Write` ownership transfers, `ArrayPool<T>.Rent`/`Return`, `CancellationTokenSource.Token`, `IMemoryOwner<T>.Memory`, `ref struct` views on resource types, `Task.Run` / event `+=`).
 - `annotated_only`: Checks only resources involving explicit lifetime attributes (`[Owned]`, `[Borrow]` including type-level `[Borrow]`, `[Release]` including `[Release]`-method types) or built-in contracts for gradual adoption.
 - `strict`: Enforces full analysis without conservative fallbacks.
 - `disabled`: Disables lifetime diagnostics.

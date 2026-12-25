@@ -316,7 +316,14 @@ internal static class BorrowLifetimeBinder
             return existing;
         }
 
-        var symbol = LifetimeOperationHelpers.GetReferencedSymbol(state.Resolve(hostOp));
+        var resolvedHost = state.Resolve(hostOp);
+        if (resolvedHost is IPropertyReferenceOperation { Property.IsStatic: false, Instance: { } propInstance, }
+            && state.TryResolveLifetimeObject(propInstance, out var instanceHost))
+        {
+            return instanceHost;
+        }
+
+        var symbol = LifetimeOperationHelpers.GetReferencedSymbol(resolvedHost);
         if (symbol is null)
         {
             return null;

@@ -140,9 +140,10 @@ internal sealed class MemberBlockReleaseCollector(
             }
         }
 
-        if ((!LifetimeOperationHelpers.IsInterlockedExchange(operation)
+        var isWriteOperation = LifetimeOperationHelpers.IsVolatileWrite(operation);
+        if ((!isWriteOperation
+                && !LifetimeOperationHelpers.IsInterlockedExchange(operation)
                 && !LifetimeOperationHelpers.IsInterlockedCompareExchange(operation))
-            || LifetimeOperationHelpers.IsNullOrDefaultOperation(operation.Arguments[1].Value)
             || !OwnedMemberLifetimeAnalysis.TryGetCurrentInstanceMember(operation.Arguments[0].Value, ownerType, out var targetMember)
             || targetMember is null)
         {
@@ -155,7 +156,22 @@ internal sealed class MemberBlockReleaseCollector(
             return;
         }
 
-        released.Released.Remove(targetMember);
+        if (released.Released.Contains(targetMember))
+        {
+            if (!LifetimeOperationHelpers.IsNullOrDefaultOperation(operation.Arguments[1].Value))
+            {
+                released.Released.Remove(targetMember);
+            }
+
+            return;
+        }
+
+        if (!isWriteOperation)
+        {
+            return;
+        }
+
+        overwrites?.Add((targetMember, operation.Arguments[0].Value.Syntax.GetLocation()));
     }
 
     private void RecordRelease(ISymbol member, Location location)

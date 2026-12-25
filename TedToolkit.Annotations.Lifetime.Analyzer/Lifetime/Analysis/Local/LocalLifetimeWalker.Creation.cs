@@ -382,6 +382,37 @@ internal sealed partial class LocalLifetimeWalker
         bool isUsing,
         out LifetimeObject created)
     {
+        if (LifetimeOperationHelpers.IsVolatileRead(invocation))
+        {
+            if (LifetimeControlFlow.UnwrapConversions(invocation.Arguments[0].Value) is IFieldReferenceOperation fieldRef)
+            {
+                if (LifetimeContractSemantics.TryGetBorrowSpec(fieldRef.Field, out var fieldBorrow))
+                {
+                    created = CreateFieldBorrow(targetSymbol, creationLocation, fieldRef, fieldBorrow, isAnnotatedOverride: true);
+                    return true;
+                }
+
+                if (ShouldDefaultFieldReadToBorrow(fieldRef)
+                    && LifetimeDefaults.TryGetDefaultFieldBorrowSpec(
+                        fieldRef.Field,
+                        contract,
+                        out var defaultBorrow,
+                        out var isFieldAnnotated))
+                {
+                    created = CreateFieldBorrow(
+                        targetSymbol,
+                        creationLocation,
+                        fieldRef,
+                        defaultBorrow,
+                        isAnnotatedOverride: isFieldAnnotated);
+                    return true;
+                }
+            }
+
+            created = null!;
+            return false;
+        }
+
         var isExchange = LifetimeOperationHelpers.IsInterlockedExchange(invocation);
         var isCompareExchange = LifetimeOperationHelpers.IsInterlockedCompareExchange(invocation);
         if (!isExchange && !isCompareExchange)
@@ -390,25 +421,16 @@ internal sealed partial class LocalLifetimeWalker
             return false;
         }
 
+        var targetOp = invocation.Arguments[0].Value;
         ClassifyInterlockedTarget(
-            invocation.Arguments[0].Value,
+            targetOp,
             out var transfersOwnership,
             out var isBorrowedTarget,
             out var isAnnotatedBoundary);
 
         if (isBorrowedTarget)
         {
-            created = BorrowLifetimeBinder.CreateBorrowObject(
-                targetSymbol,
-                creationLocation,
-                invocation.TargetMethod,
-                default,
-                invocation.TargetMethod,
-                invocation.Arguments,
-                invocation.Instance,
-                contract,
-                State,
-                isAnnotatedOverride: true);
+            created = CreateFieldBorrow(targetSymbol, creationLocation, targetOp, default, isAnnotatedOverride: true);
             return true;
         }
 
@@ -417,17 +439,7 @@ internal sealed partial class LocalLifetimeWalker
             var comparandIsNull = LifetimeOperationHelpers.IsNullOrDefaultOperation(invocation.Arguments[2].Value);
             if (comparandIsNull)
             {
-                created = BorrowLifetimeBinder.CreateBorrowObject(
-                    targetSymbol,
-                    creationLocation,
-                    invocation.TargetMethod,
-                    default,
-                    invocation.TargetMethod,
-                    invocation.Arguments,
-                    invocation.Instance,
-                    contract,
-                    State,
-                    isAnnotatedOverride: isAnnotatedBoundary);
+                created = CreateFieldBorrow(targetSymbol, creationLocation, targetOp, default, isAnnotatedOverride: isAnnotatedBoundary);
                 if (State.TryGetPendingCasTransfer(invocation, out var existingTransfer))
                 {
                     State.SetPendingCasTransfer(targetSymbol, existingTransfer);
@@ -436,16 +448,7 @@ internal sealed partial class LocalLifetimeWalker
                 return true;
             }
 
-            var isAnnotated = isAnnotatedBoundary
-                || LifetimeDefaults.HasInstanceReleaseMethod(invocation.TargetMethod.ReturnType);
-            created = State.Create(
-                targetSymbol,
-                creationLocation,
-                isUsing,
-                isBorrowed: false,
-                isStaticBorrow: false,
-                isFromAnnotatedOrBuiltIn: isAnnotated);
-
+            created = CreateOwnedAtomicReturn(targetSymbol, invocation, creationLocation, isUsing, isAnnotatedBoundary);
             if (State.TryGetPendingCasTransfer(invocation, out var casTransfer))
             {
                 var updated = new LifetimeObjectStore.PendingCasTransfer(
@@ -462,15 +465,7 @@ internal sealed partial class LocalLifetimeWalker
 
         if (transfersOwnership || LifetimeDefaults.IsResourceType(invocation.TargetMethod.ReturnType, contract))
         {
-            var isAnnotated = isAnnotatedBoundary
-                || LifetimeDefaults.HasInstanceReleaseMethod(invocation.TargetMethod.ReturnType);
-            created = State.Create(
-                targetSymbol,
-                creationLocation,
-                isUsing,
-                isBorrowed: false,
-                isStaticBorrow: false,
-                isFromAnnotatedOrBuiltIn: isAnnotated);
+            created = CreateOwnedAtomicReturn(targetSymbol, invocation, creationLocation, isUsing, isAnnotatedBoundary);
             return true;
         }
 
@@ -478,8 +473,65 @@ internal sealed partial class LocalLifetimeWalker
         return false;
     }
 
+    private LifetimeObject CreateOwnedAtomicReturn(
+        ISymbol targetSymbol,
+        IInvocationOperation invocation,
+        Location creationLocation,
+        bool isUsing,
+        bool isAnnotatedBoundary)
+    {
+        var isAnnotated = isAnnotatedBoundary
+            || LifetimeDefaults.HasInstanceReleaseMethod(invocation.TargetMethod.ReturnType);
+        return State.Create(
+            targetSymbol,
+            creationLocation,
+            isUsing,
+            isBorrowed: false,
+            isStaticBorrow: false,
+            isFromAnnotatedOrBuiltIn: isAnnotated);
+    }
+
+    private LifetimeObject CreateFieldBorrow(
+        ISymbol targetSymbol,
+        Location creationLocation,
+        IOperation targetOp,
+        in LifetimeContractSemantics.BorrowSpec spec,
+        bool isAnnotatedOverride)
+    {
+        if (LifetimeControlFlow.UnwrapConversions(targetOp) is IFieldReferenceOperation fieldRef)
+        {
+            var effectiveSpec = new LifetimeContractSemantics.BorrowSpec(
+                isStatic: spec.IsStatic || fieldRef.Field.IsStatic,
+                includeThis: false);
+            return BorrowLifetimeBinder.CreateBorrowObject(
+                targetSymbol,
+                creationLocation,
+                fieldRef.Field,
+                effectiveSpec,
+                method: null,
+                [],
+                fieldRef.Instance,
+                contract,
+                State,
+                isAnnotatedOverride: isAnnotatedOverride);
+        }
+
+        return State.Create(
+            targetSymbol,
+            creationLocation,
+            isUsing: false,
+            isBorrowed: true,
+            isStaticBorrow: false,
+            isFromAnnotatedOrBuiltIn: isAnnotatedOverride);
+    }
+
     private bool ShouldSkipDiscardedInterlocked(IInvocationOperation invocation)
     {
+        if (LifetimeOperationHelpers.IsVolatileRead(invocation))
+        {
+            return true;
+        }
+
         if (LifetimeOperationHelpers.IsInterlockedExchange(invocation))
         {
             ClassifyInterlockedTarget(invocation.Arguments[0].Value, out _, out var isBorrowedTarget, out _);

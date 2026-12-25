@@ -41,8 +41,6 @@ internal sealed partial class LocalLifetimeWalker(
 {
     private readonly LifetimeDiagnosticReporter _diagnostics = new(reportDiagnostic);
 
-    private bool _isVisitingReturnedValue;
-
     /// <summary>
     /// Gets the current abstract lifetime store for this walk.
     /// </summary>
@@ -60,9 +58,22 @@ internal sealed partial class LocalLifetimeWalker(
         base.VisitFlowCapture(operation);
         State.SetCaptureOrigin(operation.Id, operation.Value);
 
-        if (!IsUsingStatementExpression(operation.Syntax)
-            || LifetimeOperationHelpers.GetReferencedSymbol(State.Resolve(operation.Value)) is not { } sym
-            || State.GetBoundObjects(sym) is not { Count: > 0, } bound)
+        if (!IsUsingStatementExpression(operation.Syntax))
+        {
+            return;
+        }
+
+        var bound = LifetimeOperationHelpers.GetReferencedSymbol(State.Resolve(operation.Value)) is { } sym
+            ? State.GetBoundObjects(sym)
+            : Array.Empty<LifetimeObject>();
+        if (bound.Count == 0)
+        {
+            var collected = new List<LifetimeObject>();
+            State.CollectResolvedLifetimeObjects(operation.Value, collected);
+            bound = collected;
+        }
+
+        if (bound.Count == 0)
         {
             return;
         }
@@ -328,7 +339,7 @@ internal sealed partial class LocalLifetimeWalker(
         }
 
         CheckMethodArguments(operation, operation.TargetMethod, operation.Arguments);
-        CheckInterlockedTransfer(operation);
+        CheckAtomicTransfer(operation);
         CheckOutputs(operation.TargetMethod, operation.Arguments, operation.Instance);
         CheckLocalFunctionRelease(operation);
 
@@ -383,7 +394,7 @@ internal sealed partial class LocalLifetimeWalker(
 
         if (LifetimeContractSemantics.IsTransferredInput(operation.Parameter)
             || LifetimeContractSemantics.IsReleaseParameter(operation.Parameter)
-            || IsInterlockedOwnedValueArgument(operation))
+            || IsAtomicOwnedValueArgument(operation))
         {
             return;
         }
@@ -426,15 +437,7 @@ internal sealed partial class LocalLifetimeWalker(
     /// <inheritdoc />
     public override void VisitReturn(IReturnOperation operation)
     {
-        _isVisitingReturnedValue = true;
-        try
-        {
-            base.VisitReturn(operation);
-        }
-        finally
-        {
-            _isVisitingReturnedValue = false;
-        }
+        base.VisitReturn(operation);
 
         if (operation.ReturnedValue is null)
         {
@@ -476,10 +479,7 @@ internal sealed partial class LocalLifetimeWalker(
                 continue;
             }
 
-            if (!State.IsGuaranteedReleased(resource))
-            {
-                _diagnostics.ReportUnreleased(resource);
-            }
+            _diagnostics.ReportUnreleased(resource);
 
             if (resource.Symbol is IParameterSymbol { RefKind: RefKind.Ref, } refParam
                 && LifetimeContractSemantics.IsTransferredInput(refParam)
@@ -532,29 +532,13 @@ internal sealed partial class LocalLifetimeWalker(
             {
                 if (TryResolveBoundResources(store, nullOperand, out var nullResources, out _))
                 {
-                    foreach (var nullResource in nullResources)
-                    {
-                        if (!nullResource.IsBorrowed
-                            && !nullResource.IsStaticBorrow
-                            && (!store.IsUsingLocal(nullResource.Symbol) || nullResource.IsUsing))
-                        {
-                            nullResource.Release(allowUsingScopeExit: true);
-                        }
-                    }
+                    ReleaseOwnedResources(store, nullResources);
                 }
 
                 if (unwrapped is IIsPatternOperation isPattern
                     && LifetimeControlFlow.GetPatternDeclaredLocal(isPattern.Pattern) is { } declaredLocal)
                 {
-                    foreach (var patternResource in store.GetBoundObjects(declaredLocal))
-                    {
-                        if (!patternResource.IsBorrowed
-                            && !patternResource.IsStaticBorrow
-                            && (!store.IsUsingLocal(patternResource.Symbol) || patternResource.IsUsing))
-                        {
-                            patternResource.Release(allowUsingScopeExit: true);
-                        }
-                    }
+                    ReleaseOwnedResources(store, store.GetBoundObjects(declaredLocal));
                 }
             }
 
@@ -655,17 +639,53 @@ internal sealed partial class LocalLifetimeWalker(
         return false;
     }
 
-    private bool IsInterlockedOwnedValueArgument(IArgumentOperation argument)
+    private static void ReleaseOwnedResources(LifetimeObjectStore store, IEnumerable<LifetimeObject> resources)
     {
-        if (argument.Parent is not IInvocationOperation invocation
-            || argument.Parameter?.Ordinal != 1
-            || (!LifetimeOperationHelpers.IsInterlockedExchange(invocation)
-                && !LifetimeOperationHelpers.IsInterlockedCompareExchange(invocation)))
+        foreach (var resource in resources)
+        {
+            if (!resource.IsBorrowed
+                && !resource.IsStaticBorrow
+                && (!store.IsUsingLocal(resource.Symbol) || resource.IsUsing))
+            {
+                resource.Release(allowUsingScopeExit: true);
+            }
+        }
+    }
+
+    private bool IsAtomicOwnedValueArgument(IArgumentOperation argument)
+    {
+        if (argument.Parent is not IInvocationOperation invocation)
         {
             return false;
         }
 
-        ClassifyInterlockedTarget(invocation.Arguments[0].Value, out var transfersOwnership, out _, out _);
+        var isExchange = LifetimeOperationHelpers.IsInterlockedExchange(invocation);
+        var isCompareExchange = LifetimeOperationHelpers.IsInterlockedCompareExchange(invocation);
+        var isVolatileWrite = LifetimeOperationHelpers.IsVolatileWrite(invocation);
+        if (!isExchange && !isCompareExchange && !isVolatileWrite)
+        {
+            return false;
+        }
+
+        var targetOp = invocation.Arguments[0].Value;
+        if (argument.Parameter?.Ordinal == 0
+            && (isExchange || isVolatileWrite)
+            && LifetimeOperationHelpers.GetReferencedSymbol(targetOp) is not null)
+        {
+            return true;
+        }
+
+        if (argument.Parameter?.Ordinal != 1)
+        {
+            return false;
+        }
+
+        if (LifetimeOperationHelpers.GetReferencedSymbol(targetOp) is not null)
+        {
+            return true;
+        }
+
+        ClassifyInterlockedTarget(targetOp, out var transfersOwnership, out _, out _);
         return transfersOwnership;
     }
 
@@ -765,11 +785,6 @@ internal sealed partial class LocalLifetimeWalker(
 
     private void ReportReferencedUse(IOperation? operation, Location location)
     {
-        if (_isVisitingReturnedValue)
-        {
-            return;
-        }
-
         var symbol = LifetimeOperationHelpers.GetReferencedSymbol(State.Resolve(operation));
         var boundResources = symbol is not null ? State.GetBoundObjects(symbol) : Array.Empty<LifetimeObject>();
         if (symbol is null || boundResources.Count == 0)

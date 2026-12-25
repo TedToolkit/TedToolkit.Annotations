@@ -340,6 +340,7 @@ internal static class LifetimeControlFlow
                 }
 
                 if (isPattern.Pattern is IDeclarationPatternOperation declarationPattern
+                    && !declarationPattern.MatchesNull
                     && IsNullCheckEquivalentType(declarationPattern.InputType, declarationPattern.MatchedType))
                 {
                     operand = isPattern.Value;
@@ -352,6 +353,51 @@ internal static class LifetimeControlFlow
 
         operand = null!;
         trueMeansNull = false;
+        return false;
+    }
+
+    /// <summary>
+    /// Extracts the compared operands from an equality/inequality or <see cref="object.ReferenceEquals"/> check.
+    /// </summary>
+    /// <param name="operation">The condition operation.</param>
+    /// <param name="left">The left operand when matched.</param>
+    /// <param name="right">The right operand when matched.</param>
+    /// <param name="trueMeansEqual">Whether a true branch indicates the operands are equal.</param>
+    /// <returns><see langword="true"/> if <paramref name="operation"/> is a recognized equality check.</returns>
+    internal static bool TryGetEqualityCheckOperands(
+        IOperation? operation,
+        out IOperation left,
+        out IOperation right,
+        out bool trueMeansEqual)
+    {
+        var negated = false;
+        while (operation is IUnaryOperation { OperatorKind: UnaryOperatorKind.Not, } notOp)
+        {
+            negated = !negated;
+            operation = notOp.Operand;
+        }
+
+        switch (operation)
+        {
+            case IBinaryOperation { OperatorKind: BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals, } binary:
+                left = binary.LeftOperand;
+                right = binary.RightOperand;
+                trueMeansEqual = (binary.OperatorKind == BinaryOperatorKind.Equals) ^ negated;
+                return true;
+
+            case IInvocationOperation invocation
+                when invocation.TargetMethod.Name == "ReferenceEquals"
+                && invocation.TargetMethod.ContainingType?.SpecialType == SpecialType.System_Object
+                && invocation.Arguments.Length == 2:
+                left = invocation.Arguments[0].Value;
+                right = invocation.Arguments[1].Value;
+                trueMeansEqual = !negated;
+                return true;
+        }
+
+        left = null!;
+        right = null!;
+        trueMeansEqual = false;
         return false;
     }
 

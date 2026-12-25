@@ -1,0 +1,506 @@
+// -----------------------------------------------------------------------
+// <copyright file="LifetimeIssue29RegressionTests.cs" company="TedToolkit">
+// Copyright (c) TedToolkit. All rights reserved.
+// Licensed under the LGPL-3.0 license. See COPYING, COPYING.LESSER file in the project root for full license information.
+// </copyright>
+// -----------------------------------------------------------------------
+
+namespace TedToolkit.Annotations.Lifetime.Tests;
+
+/// <summary>
+/// Verifies regression fixes for GitHub issue #29 and related lifetime analyzer bugs.
+/// </summary>
+internal sealed class LifetimeIssue29RegressionTests
+{
+    /// <summary>
+    /// Verifies nested lambdas inside <c>await using (x.ConfigureAwait(false))</c> and <c>try/catch</c>
+    /// do not crash in <c>ExecuteFinallyRegion</c> and respect child CFG region boundaries.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_not_crash_in_execute_finally_region_for_nested_lambdas_inside_await_using()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using System.Threading.Tasks;
+
+            public sealed class Lease : IDisposable
+            {
+                public int Value => 1;
+                public void Dispose() { }
+            }
+
+            public sealed class AsyncResource : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+
+            public sealed class AsyncHost
+            {
+                public event Action? Changed;
+
+                public AsyncResource Open() => new();
+                public IAsyncDisposable OpenFailing() => throw new InvalidOperationException("fail");
+                public AsyncResource OpenSecond() => new();
+                public Lease Rent() => new();
+                public void Raise() => Changed?.Invoke();
+            }
+
+            public sealed class C
+            {
+                private static void ExpectThrows(Func<IAsyncDisposable> action)
+                {
+                    try
+                    {
+                        var disposable = action();
+                        disposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+                }
+
+                public async Task ExampleAsync()
+                {
+                    var host = new AsyncHost();
+                    var first = host.Open();
+                    await using (first.ConfigureAwait(false))
+                    {
+                        ExpectThrows(() => host.OpenFailing());
+                        using (var lease = host.Rent())
+                        {
+                            _ = lease.Value;
+                        }
+
+                        var failNext = true;
+                        host.Changed += () =>
+                        {
+                            if (!failNext)
+                            {
+                                return;
+                            }
+
+                            failNext = false;
+                            throw new InvalidOperationException("boom");
+                        };
+
+                        ExpectThrows(() => host.OpenSecond());
+                        using (var lease = host.Rent())
+                        {
+                            _ = lease.Value;
+                        }
+                    }
+                }
+
+                public void LambdaThrowInsideOuterTryCatch()
+                {
+                    try
+                    {
+                        Action a = () =>
+                        {
+                            var ms = new MemoryStream();
+                            throw new InvalidOperationException();
+                        };
+                        a();
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(1);
+        await Assert.That(diagnostics[0].Id).IsEqualTo("TAL004");
+    }
+
+    /// <summary>
+    /// Verifies <c>await using (x.ConfigureAwait(false))</c> releases <c>x</c>, enforces using-lock rules,
+    /// supports <c>await using var</c> aliasing, and satisfies owned member disposal.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_handle_configured_async_disposable_in_await_using()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using System.Threading;
+            using System.Threading.Tasks;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class Sink
+            {
+                public void Take([Owned] MemoryStream stream) => stream.Dispose();
+            }
+
+            public sealed class MemberHolder : IAsyncDisposable
+            {
+                [Owned] private readonly MemoryStream _stream = new();
+
+                public async ValueTask DisposeAsync()
+                {
+                    await using (_stream.ConfigureAwait(false))
+                    {
+                    }
+                }
+            }
+
+            public sealed class C
+            {
+                public async Task CopyAsync(Stream input, CancellationToken ct)
+                {
+                    var buffer = new MemoryStream();
+                    await using (buffer.ConfigureAwait(false))
+                    {
+                        await input.CopyToAsync(buffer, ct).ConfigureAwait(false);
+                    }
+                }
+
+                public async Task AliasUsingVarAsync()
+                {
+                    var buffer = new MemoryStream();
+                    await using var guard = buffer.ConfigureAwait(false);
+                    _ = buffer.Length;
+                }
+
+                public async Task RejectMoveDuringConfiguredUsing(Sink sink)
+                {
+                    var buffer = new MemoryStream();
+                    await using (buffer.ConfigureAwait(false))
+                    {
+                        sink.Take(buffer);
+                    }
+                }
+
+                public async Task<MemoryStream> RejectReturnDuringConfiguredUsing()
+                {
+                    var buffer = new MemoryStream();
+                    await using (buffer.ConfigureAwait(false))
+                    {
+                        return buffer;
+                    }
+                }
+
+                public async Task RejectPostScopeUse()
+                {
+                    var buffer = new MemoryStream();
+                    await using (buffer.ConfigureAwait(false))
+                    {
+                    }
+
+                    _ = buffer.Length;
+                }
+
+                public async Task RejectConfiguredUsingOnBorrow(MemoryStream borrowed)
+                {
+                    await using (borrowed.ConfigureAwait(false))
+                    {
+                    }
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(4);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL011")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL005")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL002")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL008")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(0);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL013")).IsEqualTo(0);
+    }
+
+    /// <summary>
+    /// Verifies non-disposable / non-<c>[Borrow]</c> constructors and owned-returning static factories do not report <c>TAL009</c>.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_not_report_TAL009_for_non_borrow_constructors_or_owned_factories()
+    {
+        const string source = """
+            using System;
+            using System.Collections.Generic;
+            using System.IO;
+
+            public sealed class Binder
+            {
+                public IReadOnlyList<string> Items { get; }
+
+                private Binder(IReadOnlyList<string> items) => Items = items;
+
+                public static Binder Create()
+                {
+                    var items = new List<string> { "a", };
+                    return new Binder(items);
+                }
+            }
+
+            public sealed class DisposableFromList : IDisposable
+            {
+                public DisposableFromList(IReadOnlyList<string> items) { }
+                public void Dispose() { }
+            }
+
+            public static class Factories
+            {
+                public static MemoryStream CreateFromList(IReadOnlyList<string> items) => new();
+                public static MemoryStream Copy(MemoryStream source) => new();
+            }
+
+            public sealed class C
+            {
+                public Exception WrapChain(Exception root)
+                {
+                    var current = root;
+                    for (var i = 0; i < 20; i++)
+                    {
+                        current = new InvalidOperationException($"level-{i}", current);
+                    }
+
+                    return current;
+                }
+
+                public DisposableFromList BuildDisposable()
+                {
+                    var items = new List<string> { "a", };
+                    return new DisposableFromList(items);
+                }
+
+                public MemoryStream BuildFromLocalList()
+                {
+                    var items = new List<string> { "a", };
+                    return Factories.CreateFromList(items);
+                }
+
+                public MemoryStream CopyAndDisposeSource()
+                {
+                    using var src = new MemoryStream();
+                    return Factories.Copy(src);
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics).IsEmpty();
+    }
+
+    /// <summary>
+    /// Verifies <c>WeakReference&lt;T&gt;.TryGetTarget</c> and related BCL non-owning <c>Try*</c> lookups default to <c>[Borrow]</c>.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_default_weak_reference_try_get_target_and_bcl_lookups_to_borrow()
+    {
+        const string source = """
+            using System;
+            using System.Collections.Generic;
+            using System.IO;
+            using System.Runtime.CompilerServices;
+
+            public sealed class C
+            {
+                public void InspectWeakReference(WeakReference<MemoryStream> weakStream)
+                {
+                    if (weakStream.TryGetTarget(out var stream))
+                    {
+                        _ = stream.Length;
+                    }
+                }
+
+                public void BadDisposeWeakReference(WeakReference<MemoryStream> weakStream)
+                {
+                    if (weakStream.TryGetTarget(out var stream))
+                    {
+                        stream.Dispose();
+                    }
+                }
+
+                public void ConditionalWeakTableAndPriorityQueue(
+                    ConditionalWeakTable<object, MemoryStream> table,
+                    object key,
+                    HashSet<MemoryStream> set,
+                    MemoryStream probe,
+                    PriorityQueue<MemoryStream, int> queue)
+                {
+                    if (table.TryGetValue(key, out var fromTable))
+                    {
+                        _ = fromTable.Length;
+                    }
+
+                    if (set.TryGetValue(probe, out var fromSet))
+                    {
+                        _ = fromSet.Length;
+                    }
+
+                    if (queue.TryPeek(out var peeked, out _))
+                    {
+                        _ = peeked.Length;
+                    }
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count).IsEqualTo(1);
+        await Assert.That(diagnostics[0].Id).IsEqualTo("TAL008");
+    }
+
+    /// <summary>
+    /// Verifies <c>Interlocked.Exchange</c> and <c>Interlocked.CompareExchange</c> ownership transfers
+    /// and pattern-declared local null-branch handling.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_support_interlocked_exchange_compare_exchange_and_pattern_null_branches()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using System.Threading;
+            using System.Threading.Tasks;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class Holder : IAsyncDisposable
+            {
+                [Owned]
+                private MemoryStream? _current;
+
+                public async Task RotateAsync()
+                {
+                    var candidate = new MemoryStream();
+                    var previous = Interlocked.Exchange(ref _current, candidate);
+                    if (previous is not null)
+                    {
+                        await previous.DisposeAsync().ConfigureAwait(false);
+                    }
+                }
+
+                public async Task RotateTwiceAsync()
+                {
+                    var first = Interlocked.Exchange(ref _current, new MemoryStream());
+                    if (first is { } f)
+                    {
+                        await f.DisposeAsync().ConfigureAwait(false);
+                    }
+
+                    var second = Interlocked.Exchange(ref _current, new MemoryStream());
+                    if (second is { } s)
+                    {
+                        await s.DisposeAsync().ConfigureAwait(false);
+                    }
+                }
+
+                public async ValueTask DisposeAsync()
+                {
+                    if (Interlocked.Exchange(ref _current, null) is { } current)
+                    {
+                        await current.DisposeAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+
+            public sealed class LazyInitOwner : IDisposable
+            {
+                [Owned]
+                private MemoryStream? _cached;
+
+                public long GetOrCreateValid()
+                {
+                    var candidate = new MemoryStream();
+                    var existing = Interlocked.CompareExchange(ref _cached, candidate, null);
+                    if (existing is not null)
+                    {
+                        candidate.Dispose();
+                        return existing.Length;
+                    }
+
+                    return candidate.Length;
+                }
+
+                public long GetOrCreatePatternValid()
+                {
+                    var candidate = new MemoryStream();
+                    if (Interlocked.CompareExchange(ref _cached, candidate, null) is { } existing)
+                    {
+                        candidate.Dispose();
+                        return existing.Length;
+                    }
+
+                    return candidate.Length;
+                }
+
+                public void ConditionalDrain(MemoryStream expected)
+                {
+                    var previous = Interlocked.CompareExchange(ref _cached, null, expected);
+                    if (ReferenceEquals(previous, expected))
+                    {
+                        previous.Dispose();
+                    }
+                }
+
+                public void Dispose() => Interlocked.Exchange(ref _cached, null)?.Dispose();
+            }
+
+            public sealed class BorrowFieldHolder
+            {
+                [Borrow]
+                private MemoryStream? _borrowed;
+
+                public void SwapBorrow([Borrow] MemoryStream next)
+                {
+                    var old = Interlocked.Exchange(ref _borrowed, next);
+                    _ = old?.Length;
+                }
+            }
+
+            public sealed class InferredLeakyHolder
+            {
+                private MemoryStream? _inferred;
+
+                public void Rotate()
+                {
+                    var next = new MemoryStream();
+                    Interlocked.Exchange(ref _inferred, next)?.Dispose();
+                }
+            }
+
+            public sealed class CasViolations : IDisposable
+            {
+                [Owned]
+                private MemoryStream? _cached;
+
+                public void LazyInitLeakOnFail()
+                {
+                    var candidate = new MemoryStream();
+                    if (Interlocked.CompareExchange(ref _cached, candidate, null) is not null)
+                    {
+                        _ = candidate.Length;
+                    }
+                }
+
+                public void BadDisposeExisting()
+                {
+                    var candidate = new MemoryStream();
+                    var existing = Interlocked.CompareExchange(ref _cached, candidate, null);
+                    if (existing is not null)
+                    {
+                        candidate.Dispose();
+                        existing.Dispose();
+                    }
+                }
+
+                public void Dispose() => Interlocked.Exchange(ref _cached, null)?.Dispose();
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL012")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL008")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL001")).IsEqualTo(0);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL003")).IsEqualTo(0);
+    }
+}

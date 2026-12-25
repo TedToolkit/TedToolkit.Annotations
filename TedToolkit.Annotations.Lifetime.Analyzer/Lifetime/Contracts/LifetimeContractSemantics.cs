@@ -247,7 +247,9 @@ internal static class LifetimeContractSemantics
 
         if (symbol is IParameterSymbol parameter && BuiltInContracts.IsBuiltInBorrowedOutParameter(parameter))
         {
-            spec = new(isStatic: false, includeThis: true);
+            spec = new(
+                isStatic: false,
+                includeThis: parameter.ContainingSymbol is IMethodSymbol { IsStatic: false, });
             return true;
         }
 

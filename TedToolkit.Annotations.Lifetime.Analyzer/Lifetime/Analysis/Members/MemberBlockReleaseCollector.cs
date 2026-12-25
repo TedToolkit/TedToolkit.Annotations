@@ -139,6 +139,23 @@ internal sealed class MemberBlockReleaseCollector(
                 RecordRelease(argMember, arg.Value.Syntax.GetLocation());
             }
         }
+
+        if ((!LifetimeOperationHelpers.IsInterlockedExchange(operation)
+                && !LifetimeOperationHelpers.IsInterlockedCompareExchange(operation))
+            || LifetimeOperationHelpers.IsNullOrDefaultOperation(operation.Arguments[1].Value)
+            || !OwnedMemberLifetimeAnalysis.TryGetCurrentInstanceMember(operation.Arguments[0].Value, ownerType, out var targetMember)
+            || targetMember is null)
+        {
+            return;
+        }
+
+        targetMember = OwnedMemberLifetimeAnalysis.NormalizeRecordMember(targetMember, recordParameterProperties);
+        if (!candidateMembers.Contains(targetMember))
+        {
+            return;
+        }
+
+        released.Released.Remove(targetMember);
     }
 
     private void RecordRelease(ISymbol member, Location location)

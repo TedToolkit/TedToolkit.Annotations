@@ -38,10 +38,11 @@ internal static class BuiltInContracts
     };
 
     /// <summary>
-    /// Read-only collection lookups (<c>TryGetValue</c> / <c>TryPeek</c>) borrow from the collection rather than transferring ownership;
-    /// removal methods (<c>TryRemove</c> / <c>TryDequeue</c> / <c>TryPop</c>) are intentionally excluded so they still transfer ownership.
+    /// Read-only <c>TryGetValue</c> lookups borrow from the container rather than transferring ownership;
+    /// removal methods (<c>TryRemove</c> / <c>TryDequeue</c> / <c>TryPop</c> / <c>TryRead</c> / <c>TryTake</c>) are intentionally excluded
+    /// so they still transfer ownership.
     /// </summary>
-    private static readonly HashSet<string> _borrowedOutLookupTypes = new(StringComparer.Ordinal)
+    private static readonly HashSet<string> _borrowedOutTryGetValueTypes = new(StringComparer.Ordinal)
     {
         "System.Collections.Generic.IDictionary`2",
         "System.Collections.Generic.IReadOnlyDictionary`2",
@@ -49,13 +50,31 @@ internal static class BuiltInContracts
         "System.Collections.Concurrent.ConcurrentDictionary`2",
         "System.Collections.Generic.SortedDictionary`2",
         "System.Collections.Generic.SortedList`2",
+        "System.Collections.Generic.OrderedDictionary`2",
         "System.Collections.Immutable.IImmutableDictionary`2",
         "System.Collections.Immutable.ImmutableDictionary`2",
         "System.Collections.Immutable.ImmutableSortedDictionary`2",
+        "System.Collections.Frozen.FrozenDictionary`2",
+        "System.Collections.Generic.HashSet`1",
+        "System.Collections.Generic.SortedSet`1",
+        "System.Collections.Immutable.IImmutableSet`1",
+        "System.Collections.Immutable.ImmutableHashSet`1",
+        "System.Collections.Immutable.ImmutableSortedSet`1",
+        "System.Collections.Frozen.FrozenSet`1",
+        "System.Collections.ObjectModel.KeyedCollection`2",
+        "System.Runtime.CompilerServices.ConditionalWeakTable`2",
+        "Microsoft.Extensions.Caching.Memory.IMemoryCache",
+        "Microsoft.Extensions.Caching.Memory.CacheExtensions",
+    };
+
+    private static readonly HashSet<string> _borrowedOutTryPeekTypes = new(StringComparer.Ordinal)
+    {
         "System.Collections.Generic.Queue`1",
         "System.Collections.Generic.Stack`1",
         "System.Collections.Concurrent.ConcurrentQueue`1",
         "System.Collections.Concurrent.ConcurrentStack`1",
+        "System.Collections.Generic.PriorityQueue`2",
+        "System.Threading.Channels.ChannelReader`1",
     };
 
     /// <summary>
@@ -195,12 +214,15 @@ internal static class BuiltInContracts
 
         foreach (var related in LifetimeContractSemantics.GetRelatedMethods(method))
         {
-            if (related.Name is not ("TryGetValue" or "TryPeek") || related.ContainingType is not { } owner)
+            if (related.ContainingType is not { } owner)
             {
                 continue;
             }
 
-            if (_borrowedOutLookupTypes.Contains(GetMetadataFullName(owner.OriginalDefinition)))
+            var ownerName = GetMetadataFullName(owner.OriginalDefinition);
+            if ((related.Name == "TryGetTarget" && ownerName == "System.WeakReference`1")
+                || (related.Name == "TryGetValue" && _borrowedOutTryGetValueTypes.Contains(ownerName))
+                || (related.Name == "TryPeek" && _borrowedOutTryPeekTypes.Contains(ownerName)))
             {
                 return true;
             }

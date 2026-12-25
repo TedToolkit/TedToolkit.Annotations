@@ -29,6 +29,10 @@ internal sealed class LifetimeObjectStore
 
     private readonly Dictionary<ILocalSymbol, LifetimeObject> _asyncDisposeResults = new(SymbolEqualityComparer.Default);
 
+    private readonly Dictionary<ISymbol, PendingCasTransfer> _casBySymbol = new(SymbolEqualityComparer.Default);
+
+    private readonly Dictionary<IOperation, PendingCasTransfer> _casByOperation = [];
+
     private readonly IdentityProvider _identities;
 
     private readonly HashSet<ISymbol> _usingSymbols;
@@ -245,9 +249,24 @@ internal sealed class LifetimeObjectStore
     /// <param name="results">The list receiving distinct resolved lifetime objects.</param>
     internal void CollectResolvedLifetimeObjects(IOperation? operation, List<LifetimeObject> results)
     {
-        while (operation is IConversionOperation or IParenthesizedOperation)
+        while (true)
         {
-            operation = operation is IConversionOperation conv ? conv.Operand : ((IParenthesizedOperation)operation).Operand;
+            if (operation is IConversionOperation conv)
+            {
+                operation = conv.Operand;
+            }
+            else if (operation is IParenthesizedOperation paren)
+            {
+                operation = paren.Operand;
+            }
+            else if (LifetimeOperationHelpers.TryUnwrapConfiguredAsyncDisposable(operation, out var asyncSource))
+            {
+                operation = asyncSource;
+            }
+            else
+            {
+                break;
+            }
         }
 
         if (operation is not IFlowCaptureReferenceOperation captureRef
@@ -328,6 +347,8 @@ internal sealed class LifetimeObjectStore
             IFlowCaptureReferenceOperation captureReference
                 when _captureOrigins.TryGetValue(captureReference.Id, out var origins) && origins.Count == 1 =>
                 Resolve(origins[0]),
+            IInvocationOperation invocation when LifetimeOperationHelpers.TryUnwrapConfiguredAsyncDisposable(invocation, out var source) =>
+                Resolve(source),
             IConversionOperation conversion => Resolve(conversion.Operand),
             IParenthesizedOperation parenthesized => Resolve(parenthesized.Operand),
             _ => operation,
@@ -371,6 +392,70 @@ internal sealed class LifetimeObjectStore
 
         objects = null!;
         return false;
+    }
+
+    /// <summary>
+    /// Records a pending <c>Interlocked.CompareExchange</c> transfer for an invocation operation.
+    /// </summary>
+    /// <param name="invocation">The invocation operation.</param>
+    /// <param name="transfer">The pending CAS transfer metadata.</param>
+    internal void SetPendingCasTransfer(IOperation invocation, in PendingCasTransfer transfer)
+    {
+        _casByOperation[invocation] = transfer;
+    }
+
+    /// <summary>
+    /// Associates a symbol with a pending <c>Interlocked.CompareExchange</c> transfer.
+    /// </summary>
+    /// <param name="symbol">The symbol receiving the CAS return value.</param>
+    /// <param name="transfer">The pending CAS transfer metadata.</param>
+    internal void SetPendingCasTransfer(ISymbol symbol, in PendingCasTransfer transfer)
+    {
+        _casBySymbol[symbol] = transfer;
+    }
+
+    /// <summary>
+    /// Removes any pending <c>Interlocked.CompareExchange</c> transfer associated with <paramref name="symbol"/>.
+    /// </summary>
+    /// <param name="symbol">The symbol to clear.</param>
+    internal void RemovePendingCasTransfer(ISymbol symbol)
+    {
+        _casBySymbol.Remove(symbol);
+    }
+
+    /// <summary>
+    /// Attempts to resolve a pending <c>Interlocked.CompareExchange</c> transfer for <paramref name="operand"/>.
+    /// </summary>
+    /// <param name="operand">The operation to inspect.</param>
+    /// <param name="transfer">The resolved transfer metadata when found.</param>
+    /// <returns><see langword="true"/> if a pending CAS transfer was found.</returns>
+    internal bool TryGetPendingCasTransfer(IOperation? operand, out PendingCasTransfer transfer)
+    {
+        var resolved = Resolve(operand);
+        if (resolved is not null && _casByOperation.TryGetValue(resolved, out transfer))
+        {
+            return true;
+        }
+
+        if (LifetimeOperationHelpers.GetReferencedSymbol(resolved) is { } sym
+            && _casBySymbol.TryGetValue(sym, out transfer))
+        {
+            return true;
+        }
+
+        transfer = default;
+        return false;
+    }
+
+    /// <summary>
+    /// Attempts to look up a tracked <see cref="LifetimeObject"/> by its logical <paramref name="identity"/>.
+    /// </summary>
+    /// <param name="identity">The object identity.</param>
+    /// <param name="obj">The resolved lifetime object when found.</param>
+    /// <returns><see langword="true"/> if found.</returns>
+    internal bool TryGetObjectByIdentity(int identity, out LifetimeObject obj)
+    {
+        return _allObjects.TryGetValue(identity, out obj!);
     }
 
     /// <summary>
@@ -424,6 +509,16 @@ internal sealed class LifetimeObjectStore
             clone._asyncDisposeResults.Add(pair.Key, clone._allObjects[pair.Value.Identity]);
         }
 
+        foreach (var pair in _casBySymbol)
+        {
+            clone._casBySymbol.Add(pair.Key, pair.Value);
+        }
+
+        foreach (var pair in _casByOperation)
+        {
+            clone._casByOperation.Add(pair.Key, pair.Value);
+        }
+
         return clone;
     }
 
@@ -438,7 +533,9 @@ internal sealed class LifetimeObjectStore
             || _allObjects.Count != other._allObjects.Count
             || _captureOrigins.Count != other._captureOrigins.Count
             || _capturedObjectIdentities.Count != other._capturedObjectIdentities.Count
-            || _asyncDisposeResults.Count != other._asyncDisposeResults.Count)
+            || _asyncDisposeResults.Count != other._asyncDisposeResults.Count
+            || _casBySymbol.Count != other._casBySymbol.Count
+            || _casByOperation.Count != other._casByOperation.Count)
         {
             return false;
         }
@@ -466,7 +563,13 @@ internal sealed class LifetimeObjectStore
                 && pair.Value.SequenceEqual(otherIds))
             && _asyncDisposeResults.All(pair =>
                 other._asyncDisposeResults.TryGetValue(pair.Key, out var otherResource)
-                && pair.Value.Identity == otherResource.Identity);
+                && pair.Value.Identity == otherResource.Identity)
+            && _casBySymbol.All(pair =>
+                other._casBySymbol.TryGetValue(pair.Key, out var otherCas)
+                && pair.Value.Equals(otherCas))
+            && _casByOperation.All(pair =>
+                other._casByOperation.TryGetValue(pair.Key, out var otherCas)
+                && pair.Value.Equals(otherCas));
     }
 
     /// <summary>
@@ -480,6 +583,8 @@ internal sealed class LifetimeObjectStore
         _captureOrigins.Clear();
         _capturedObjectIdentities.Clear();
         _asyncDisposeResults.Clear();
+        _casBySymbol.Clear();
+        _casByOperation.Clear();
         foreach (var pair in source._allObjects)
         {
             _allObjects.Add(pair.Key, pair.Value);
@@ -503,6 +608,16 @@ internal sealed class LifetimeObjectStore
         foreach (var pair in source._asyncDisposeResults)
         {
             _asyncDisposeResults.Add(pair.Key, pair.Value);
+        }
+
+        foreach (var pair in source._casBySymbol)
+        {
+            _casBySymbol.Add(pair.Key, pair.Value);
+        }
+
+        foreach (var pair in source._casByOperation)
+        {
+            _casByOperation.Add(pair.Key, pair.Value);
         }
     }
 
@@ -605,6 +720,40 @@ internal sealed class LifetimeObjectStore
             merged._asyncDisposeResults.Remove(local);
         }
 
+        foreach (var pair in second._casBySymbol)
+        {
+            if (first._casBySymbol.TryGetValue(pair.Key, out var firstCas) && firstCas.Equals(pair.Value))
+            {
+                merged._casBySymbol[pair.Key] = pair.Value;
+            }
+            else
+            {
+                merged._casBySymbol.Remove(pair.Key);
+            }
+        }
+
+        foreach (var sym in first._casBySymbol.Keys.Where(sym => !second._casBySymbol.ContainsKey(sym)).ToList())
+        {
+            merged._casBySymbol.Remove(sym);
+        }
+
+        foreach (var pair in second._casByOperation)
+        {
+            if (first._casByOperation.TryGetValue(pair.Key, out var firstCas) && firstCas.Equals(pair.Value))
+            {
+                merged._casByOperation[pair.Key] = pair.Value;
+            }
+            else
+            {
+                merged._casByOperation.Remove(pair.Key);
+            }
+        }
+
+        foreach (var op in first._casByOperation.Keys.Where(op => !second._casByOperation.ContainsKey(op)).ToList())
+        {
+            merged._casByOperation.Remove(op);
+        }
+
         return merged;
     }
 
@@ -675,6 +824,79 @@ internal sealed class LifetimeObjectStore
         internal bool IsGuaranteedReleased(int identity)
         {
             return _guaranteedReleaseIdentities.Contains(identity);
+        }
+    }
+
+    /// <summary>
+    /// Tracks a pending <c>Interlocked.CompareExchange</c> transfer across its result branch check.
+    /// </summary>
+    internal readonly struct PendingCasTransfer : IEquatable<PendingCasTransfer>
+    {
+        /// <summary>
+        /// Initializes a new instance of the <see cref="PendingCasTransfer"/> struct.
+        /// </summary>
+        /// <param name="replacementObjectIdentity">The identity of the candidate replacement object, if any.</param>
+        /// <param name="returnObjectIdentity">The identity of the returned previous object, if any.</param>
+        /// <param name="comparandIsNull">Whether the comparand is <see langword="null"/> or <see langword="default"/>.</param>
+        /// <param name="comparandSymbol">The symbol of the comparand when non-null, if any.</param>
+        internal PendingCasTransfer(
+            int? replacementObjectIdentity,
+            int? returnObjectIdentity,
+            bool comparandIsNull,
+            ISymbol? comparandSymbol)
+        {
+            ReplacementObjectIdentity = replacementObjectIdentity;
+            ReturnObjectIdentity = returnObjectIdentity;
+            ComparandIsNull = comparandIsNull;
+            ComparandSymbol = comparandSymbol;
+        }
+
+        /// <summary>
+        /// Gets the identity of the candidate replacement object, if any.
+        /// </summary>
+        internal int? ReplacementObjectIdentity { get; }
+
+        /// <summary>
+        /// Gets the identity of the returned previous object, if any.
+        /// </summary>
+        internal int? ReturnObjectIdentity { get; }
+
+        /// <summary>
+        /// Gets a value indicating whether the comparand is <see langword="null"/> or <see langword="default"/>.
+        /// </summary>
+        internal bool ComparandIsNull { get; }
+
+        /// <summary>
+        /// Gets the comparand symbol when non-null, if any.
+        /// </summary>
+        internal ISymbol? ComparandSymbol { get; }
+
+        /// <inheritdoc />
+        public bool Equals(PendingCasTransfer other)
+        {
+            return ReplacementObjectIdentity == other.ReplacementObjectIdentity
+                && ReturnObjectIdentity == other.ReturnObjectIdentity
+                && ComparandIsNull == other.ComparandIsNull
+                && SymbolEqualityComparer.Default.Equals(ComparandSymbol, other.ComparandSymbol);
+        }
+
+        /// <inheritdoc />
+        public override bool Equals(object? obj)
+        {
+            return obj is PendingCasTransfer other && Equals(other);
+        }
+
+        /// <inheritdoc />
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                var hash = ReplacementObjectIdentity.GetHashCode();
+                hash = (hash * 397) ^ ReturnObjectIdentity.GetHashCode();
+                hash = (hash * 397) ^ ComparandIsNull.GetHashCode();
+                hash = (hash * 397) ^ SymbolEqualityComparer.Default.GetHashCode(ComparandSymbol);
+                return hash;
+            }
         }
     }
 }

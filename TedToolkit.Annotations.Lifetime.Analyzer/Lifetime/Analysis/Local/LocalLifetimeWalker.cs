@@ -328,6 +328,7 @@ internal sealed partial class LocalLifetimeWalker(
         }
 
         CheckMethodArguments(operation, operation.TargetMethod, operation.Arguments);
+        CheckInterlockedTransfer(operation);
         CheckOutputs(operation.TargetMethod, operation.Arguments, operation.Instance);
         CheckLocalFunctionRelease(operation);
 
@@ -381,7 +382,8 @@ internal sealed partial class LocalLifetimeWalker(
         }
 
         if (LifetimeContractSemantics.IsTransferredInput(operation.Parameter)
-            || LifetimeContractSemantics.IsReleaseParameter(operation.Parameter))
+            || LifetimeContractSemantics.IsReleaseParameter(operation.Parameter)
+            || IsInterlockedOwnedValueArgument(operation))
         {
             return;
         }
@@ -514,16 +516,79 @@ internal sealed partial class LocalLifetimeWalker(
         if (LifetimeControlFlow.TryGetNullCheckOperand(unwrapped, out var nullOperand, out var trueMeansNull))
         {
             var isNullBranch = (negated ? !branchTaken : branchTaken) == trueMeansNull;
-            if (isNullBranch && TryResolveBoundResources(store, nullOperand, out var nullResources, out _))
+            if (store.TryGetPendingCasTransfer(nullOperand, out var nullCas) && nullCas.ComparandIsNull)
             {
-                foreach (var nullResource in nullResources)
+                if (isNullBranch
+                    && nullCas.ReplacementObjectIdentity is { } replId
+                    && store.TryGetObjectByIdentity(replId, out var replObj))
                 {
-                    if (!nullResource.IsBorrowed
-                        && !nullResource.IsStaticBorrow
-                        && (!store.IsUsingLocal(nullResource.Symbol) || nullResource.IsUsing))
+                    replObj.Move();
+                }
+
+                return;
+            }
+
+            if (isNullBranch)
+            {
+                if (TryResolveBoundResources(store, nullOperand, out var nullResources, out _))
+                {
+                    foreach (var nullResource in nullResources)
                     {
-                        nullResource.Release(allowUsingScopeExit: true);
+                        if (!nullResource.IsBorrowed
+                            && !nullResource.IsStaticBorrow
+                            && (!store.IsUsingLocal(nullResource.Symbol) || nullResource.IsUsing))
+                        {
+                            nullResource.Release(allowUsingScopeExit: true);
+                        }
                     }
+                }
+
+                if (unwrapped is IIsPatternOperation isPattern
+                    && LifetimeControlFlow.GetPatternDeclaredLocal(isPattern.Pattern) is { } declaredLocal)
+                {
+                    foreach (var patternResource in store.GetBoundObjects(declaredLocal))
+                    {
+                        if (!patternResource.IsBorrowed
+                            && !patternResource.IsStaticBorrow
+                            && (!store.IsUsingLocal(patternResource.Symbol) || patternResource.IsUsing))
+                        {
+                            patternResource.Release(allowUsingScopeExit: true);
+                        }
+                    }
+                }
+            }
+
+            return;
+        }
+
+        if (LifetimeControlFlow.TryGetEqualityCheckOperands(unwrapped, out var left, out var right, out var trueMeansEqual))
+        {
+            if (TryResolveCasEquality(store, left, right, out var casTransfer)
+                || TryResolveCasEquality(store, right, left, out casTransfer))
+            {
+                var casSucceeded = (negated ? !branchTaken : branchTaken) == trueMeansEqual;
+                if (casSucceeded)
+                {
+                    if (casTransfer.ReplacementObjectIdentity is { } replId
+                        && store.TryGetObjectByIdentity(replId, out var replObj))
+                    {
+                        replObj.Move();
+                    }
+
+                    if (casTransfer.ReturnObjectIdentity is { } retId
+                        && casTransfer.ComparandSymbol is { } compSym
+                        && store.GetBoundObjects(compSym).Count == 0
+                        && store.TryGetObjectByIdentity(retId, out var retObj))
+                    {
+                        store.Set(compSym, retObj);
+                    }
+                }
+                else if (casTransfer.ReturnObjectIdentity is { } retId
+                    && store.TryGetObjectByIdentity(retId, out var retObj)
+                    && !retObj.IsBorrowed
+                    && !retObj.IsStaticBorrow)
+                {
+                    retObj.Release(allowUsingScopeExit: true);
                 }
             }
 
@@ -563,6 +628,45 @@ internal sealed partial class LocalLifetimeWalker(
 
         return node?.Parent is UsingStatementSyntax usingStatement
             && usingStatement.Expression == node;
+    }
+
+    private static bool TryResolveCasEquality(
+        LifetimeObjectStore store,
+        IOperation casCandidate,
+        IOperation comparandCandidate,
+        out LifetimeObjectStore.PendingCasTransfer transfer)
+    {
+        if (!store.TryGetPendingCasTransfer(casCandidate, out transfer)
+            || transfer.ComparandIsNull
+            || transfer.ComparandSymbol is null)
+        {
+            transfer = default;
+            return false;
+        }
+
+        var comparandSym = LifetimeOperationHelpers.GetReferencedSymbol(store.Resolve(comparandCandidate));
+        if (comparandSym is not null
+            && SymbolEqualityComparer.Default.Equals(comparandSym, transfer.ComparandSymbol))
+        {
+            return true;
+        }
+
+        transfer = default;
+        return false;
+    }
+
+    private bool IsInterlockedOwnedValueArgument(IArgumentOperation argument)
+    {
+        if (argument.Parent is not IInvocationOperation invocation
+            || argument.Parameter?.Ordinal != 1
+            || (!LifetimeOperationHelpers.IsInterlockedExchange(invocation)
+                && !LifetimeOperationHelpers.IsInterlockedCompareExchange(invocation)))
+        {
+            return false;
+        }
+
+        ClassifyInterlockedTarget(invocation.Arguments[0].Value, out var transfersOwnership, out _, out _);
+        return transfersOwnership;
     }
 
     private static bool TryResolveBoundResources(

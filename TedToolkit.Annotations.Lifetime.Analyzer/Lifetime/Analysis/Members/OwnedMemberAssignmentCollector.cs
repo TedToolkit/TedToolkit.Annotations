@@ -145,6 +145,24 @@ internal sealed class OwnedMemberAssignmentCollector(
 
             TransferredParameters.Add(argParam);
         }
+
+        if (!LifetimeOperationHelpers.IsInterlockedExchange(operation)
+            && !LifetimeOperationHelpers.IsInterlockedCompareExchange(operation))
+        {
+            return;
+        }
+
+        TrackPrimaryParameterTransfer(operation.Arguments[1].Value);
+        if (LifetimeControlFlow.UnwrapConversions(operation.Arguments[0].Value) is not IFieldReferenceOperation fieldRef
+            || !LifetimeOperationHelpers.IsCurrentInstanceReference(fieldRef.Instance, ownerType)
+            || !candidateFields.Contains(fieldRef.Field)
+            || !LifetimeDefaults.IsResourceType(fieldRef.Field.Type, contract)
+            || !IsOwnedValue(operation.Arguments[1].Value))
+        {
+            return;
+        }
+
+        OwnedFields.Add(fieldRef.Field);
     }
 
     private void TrackPrimaryParameterTransfer(IOperation value)

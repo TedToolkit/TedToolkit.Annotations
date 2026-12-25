@@ -248,10 +248,10 @@ internal static class LocalLifetimeAnalysis
                 cancellationToken);
 
             if (block.FallThroughSuccessor?.Semantics == ControlFlowBranchSemantics.Throw
-                && !IsInsideTryWithCatch(block))
+                && !IsInsideTryWithCatch(block, graph))
             {
                 var throwState = output.Clone();
-                foreach (var finallyRegion in GetEnclosingFinallyRegions(block))
+                foreach (var finallyRegion in GetEnclosingFinallyRegions(block, graph))
                 {
                     throwState = ExecuteFinallyRegion(
                         graph,
@@ -281,9 +281,11 @@ internal static class LocalLifetimeAnalysis
         }
     }
 
-    private static IEnumerable<ControlFlowRegion> GetEnclosingFinallyRegions(BasicBlock block)
+    private static IEnumerable<ControlFlowRegion> GetEnclosingFinallyRegions(BasicBlock block, ControlFlowGraph graph)
     {
-        for (var region = block.EnclosingRegion; region is not null; region = region.EnclosingRegion)
+        for (var region = block.EnclosingRegion;
+            region is not null && !ReferenceEquals(region, graph.Root) && region.Kind != ControlFlowRegionKind.Root;
+            region = region.EnclosingRegion)
         {
             if (region.Kind == ControlFlowRegionKind.Try
                 && region.EnclosingRegion is { Kind: ControlFlowRegionKind.TryAndFinally, } tryFinally)
@@ -299,9 +301,11 @@ internal static class LocalLifetimeAnalysis
         }
     }
 
-    private static bool IsInsideTryWithCatch(BasicBlock block)
+    private static bool IsInsideTryWithCatch(BasicBlock block, ControlFlowGraph graph)
     {
-        for (var region = block.EnclosingRegion; region is not null; region = region.EnclosingRegion)
+        for (var region = block.EnclosingRegion;
+            region is not null && !ReferenceEquals(region, graph.Root) && region.Kind != ControlFlowRegionKind.Root;
+            region = region.EnclosingRegion)
         {
             if (region.Kind == ControlFlowRegionKind.Try
                 && region.EnclosingRegion?.Kind == ControlFlowRegionKind.TryAndCatch)
@@ -325,13 +329,26 @@ internal static class LocalLifetimeAnalysis
         IMethodSymbol? owningMethod,
         CancellationToken cancellationToken)
     {
+        if (region.FirstBlockOrdinal < 0
+            || region.LastBlockOrdinal < region.FirstBlockOrdinal
+            || region.LastBlockOrdinal >= graph.Blocks.Length)
+        {
+            return entryState;
+        }
+
         var regionInputs = new Dictionary<int, LifetimeObjectStore>() { [region.FirstBlockOrdinal] = entryState, };
         var pending = new Queue<int>();
         pending.Enqueue(region.FirstBlockOrdinal);
+        LifetimeObjectStore? exitMerged = null;
 
         while (pending.Count > 0)
         {
             var ordinal = pending.Dequeue();
+            if (ordinal < 0 || ordinal >= graph.Blocks.Length)
+            {
+                continue;
+            }
+
             var block = graph.Blocks[ordinal];
             var output = ProcessBlock(
                 block,
@@ -344,6 +361,18 @@ internal static class LocalLifetimeAnalysis
                 owningMethod,
                 graph,
                 cancellationToken);
+
+            if (block.FallThroughSuccessor?.Semantics == ControlFlowBranchSemantics.StructuredExceptionHandling)
+            {
+                var exitState = ApplyTryEdge(block, block.FallThroughSuccessor.Destination?.Ordinal ?? -1, output, contract);
+                exitMerged = exitMerged is null ? exitState.Clone() : LifetimeObjectStore.Merge(exitMerged, exitState);
+            }
+
+            if (block.ConditionalSuccessor?.Semantics == ControlFlowBranchSemantics.StructuredExceptionHandling)
+            {
+                var exitState = ApplyTryEdge(block, block.ConditionalSuccessor.Destination?.Ordinal ?? -1, output, contract);
+                exitMerged = exitMerged is null ? exitState.Clone() : LifetimeObjectStore.Merge(exitMerged, exitState);
+            }
 
             foreach (var succ in successors[ordinal])
             {
@@ -368,6 +397,11 @@ internal static class LocalLifetimeAnalysis
                     }
                 }
             }
+        }
+
+        if (exitMerged is not null)
+        {
+            return exitMerged;
         }
 
         if (!regionInputs.TryGetValue(region.LastBlockOrdinal, out var lastInput))

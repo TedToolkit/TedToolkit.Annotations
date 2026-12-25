@@ -16,6 +16,37 @@ namespace TedToolkit.Annotations.Analyzer.Lifetime.Contracts;
 internal static class LifetimeOperationHelpers
 {
     /// <summary>
+    /// Unwraps a <c>ConfigureAwait(...)</c> call returning <c>System.Runtime.CompilerServices.ConfiguredAsyncDisposable</c>.
+    /// </summary>
+    /// <param name="operation">The operation to inspect.</param>
+    /// <param name="source">The underlying async-disposable operand when matched.</param>
+    /// <returns><see langword="true"/> if <paramref name="operation"/> is a <c>ConfiguredAsyncDisposable</c> wrapper.</returns>
+    internal static bool TryUnwrapConfiguredAsyncDisposable(IOperation? operation, out IOperation source)
+    {
+        if (operation is IInvocationOperation invocation
+            && invocation.TargetMethod.Name == "ConfigureAwait"
+            && invocation.Type is INamedTypeSymbol returnType
+            && BuiltInContracts.GetMetadataFullName(returnType.OriginalDefinition)
+                == "System.Runtime.CompilerServices.ConfiguredAsyncDisposable")
+        {
+            if (invocation.Instance is { } instance)
+            {
+                source = instance;
+                return true;
+            }
+
+            if (invocation.Arguments.Length > 0)
+            {
+                source = invocation.Arguments[0].Value;
+                return true;
+            }
+        }
+
+        source = null!;
+        return false;
+    }
+
+    /// <summary>
     /// Resolves the referenced <see cref="ILocalSymbol"/> from <paramref name="operation"/>, unwrapping conversions, declarations, and conditional access.
     /// </summary>
     /// <param name="operation">The operation to inspect.</param>
@@ -28,6 +59,8 @@ internal static class LifetimeOperationHelpers
             IDeclarationExpressionOperation declaration => GetReferencedLocal(declaration.Expression),
             IConditionalAccessInstanceOperation conditionalAccess =>
                 GetReferencedLocal(GetConditionalAccessReceiver(conditionalAccess)),
+            IInvocationOperation invocation when TryUnwrapConfiguredAsyncDisposable(invocation, out var source) =>
+                GetReferencedLocal(source),
             IConversionOperation conversion => GetReferencedLocal(conversion.Operand),
             IParenthesizedOperation parenthesized => GetReferencedLocal(parenthesized.Operand),
             _ => null,
@@ -48,6 +81,8 @@ internal static class LifetimeOperationHelpers
             IDeclarationExpressionOperation declaration => GetReferencedSymbol(declaration.Expression),
             IConditionalAccessInstanceOperation conditionalAccess =>
                 GetReferencedSymbol(GetConditionalAccessReceiver(conditionalAccess)),
+            IInvocationOperation invocation when TryUnwrapConfiguredAsyncDisposable(invocation, out var source) =>
+                GetReferencedSymbol(source),
             IConversionOperation conversion => GetReferencedSymbol(conversion.Operand),
             IParenthesizedOperation parenthesized => GetReferencedSymbol(parenthesized.Operand),
             _ => null,
@@ -174,5 +209,49 @@ internal static class LifetimeOperationHelpers
         return operation is IVariableDeclaratorOperation { Symbol: ILocalSymbol local, }
             ? local
             : GetReferencedLocal(operation);
+    }
+
+    /// <summary>
+    /// Determines whether <paramref name="invocation"/> is a call to <c>System.Threading.Interlocked.Exchange</c>.
+    /// </summary>
+    /// <param name="invocation">The invocation operation.</param>
+    /// <returns><see langword="true"/> if the call is <c>Interlocked.Exchange</c>.</returns>
+    internal static bool IsInterlockedExchange(IInvocationOperation invocation)
+    {
+        return invocation.TargetMethod.Name == "Exchange"
+            && invocation.TargetMethod.ContainingType?.Name == "Interlocked"
+            && invocation.TargetMethod.ContainingType.ContainingNamespace?.ToDisplayString() == "System.Threading"
+            && invocation.Arguments.Length == 2;
+    }
+
+    /// <summary>
+    /// Determines whether <paramref name="invocation"/> is a call to <c>System.Threading.Interlocked.CompareExchange</c>.
+    /// </summary>
+    /// <param name="invocation">The invocation operation.</param>
+    /// <returns><see langword="true"/> if the call is <c>Interlocked.CompareExchange</c>.</returns>
+    internal static bool IsInterlockedCompareExchange(IInvocationOperation invocation)
+    {
+        return invocation.TargetMethod.Name == "CompareExchange"
+            && invocation.TargetMethod.ContainingType?.Name == "Interlocked"
+            && invocation.TargetMethod.ContainingType.ContainingNamespace?.ToDisplayString() == "System.Threading"
+            && invocation.Arguments.Length == 3;
+    }
+
+    /// <summary>
+    /// Determines whether <paramref name="operation"/> represents a <see langword="null"/> or <see langword="default"/> value.
+    /// </summary>
+    /// <param name="operation">The operation to inspect.</param>
+    /// <returns><see langword="true"/> if <paramref name="operation"/> is <see langword="null"/> or <see langword="default"/>.</returns>
+    internal static bool IsNullOrDefaultOperation(IOperation? operation)
+    {
+        while (operation is IConversionOperation or IParenthesizedOperation)
+        {
+            operation = operation is IConversionOperation conversion
+                ? conversion.Operand
+                : ((IParenthesizedOperation)operation).Operand;
+        }
+
+        return operation is IDefaultValueOperation
+            || operation?.ConstantValue is { HasValue: true, Value: null, };
     }
 }

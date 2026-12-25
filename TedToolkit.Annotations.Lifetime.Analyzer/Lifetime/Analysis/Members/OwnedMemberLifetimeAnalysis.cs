@@ -126,8 +126,14 @@ internal static class OwnedMemberLifetimeAnalysis
                     ownerType,
                     out member);
 
-            case IInvocationOperation invocation when IsInterlockedExchange(invocation):
+            case IInvocationOperation invocation when
+                LifetimeOperationHelpers.IsInterlockedExchange(invocation)
+                && LifetimeOperationHelpers.IsNullOrDefaultOperation(invocation.Arguments[1].Value):
                 return TryGetCurrentInstanceMember(invocation.Arguments[0].Value, ownerType, out member);
+
+            case IInvocationOperation invocation when
+                LifetimeOperationHelpers.TryUnwrapConfiguredAsyncDisposable(invocation, out var asyncDisposableSource):
+                return TryGetCurrentInstanceMember(asyncDisposableSource, ownerType, out member);
 
             case IConversionOperation conversion:
                 return TryGetCurrentInstanceMember(conversion.Operand, ownerType, out member);
@@ -262,13 +268,5 @@ internal static class OwnedMemberLifetimeAnalysis
         {
             targets.Add(called.OriginalDefinition);
         }
-    }
-
-    private static bool IsInterlockedExchange(IInvocationOperation invocation)
-    {
-        return invocation.TargetMethod.Name == "Exchange"
-            && invocation.TargetMethod.ContainingType?.Name == "Interlocked"
-            && invocation.TargetMethod.ContainingType.ContainingNamespace?.ToDisplayString() == "System.Threading"
-            && invocation.Arguments.Length >= 1;
     }
 }

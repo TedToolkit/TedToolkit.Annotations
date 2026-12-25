@@ -22,21 +22,30 @@ internal sealed class DisposableContract
 
     private const string VALUE_TASK_TYPE_NAME = "System.Threading.Tasks.ValueTask";
 
+    private const string CONFIGURED_ASYNC_DISPOSABLE_TYPE_NAME = "System.Runtime.CompilerServices.ConfiguredAsyncDisposable";
+
     private readonly IMethodSymbol? _safeHandleReleaseMethod;
 
     private readonly INamedTypeSymbol? _valueTaskType;
+
+    private readonly IMethodSymbol? _configuredAsyncDisposeMethod;
 
     private DisposableContract(
         INamedTypeSymbol? disposableType,
         INamedTypeSymbol? asyncDisposableType,
         INamedTypeSymbol? safeHandleType,
-        INamedTypeSymbol? valueTaskType)
+        INamedTypeSymbol? valueTaskType,
+        INamedTypeSymbol? configuredAsyncDisposableType)
     {
         DisposableType = disposableType;
         AsyncDisposableType = asyncDisposableType;
         _valueTaskType = valueTaskType;
         DisposeMethod = disposableType?.GetMembers("Dispose").OfType<IMethodSymbol>().SingleOrDefault();
         DisposeAsyncMethod = asyncDisposableType?.GetMembers("DisposeAsync").OfType<IMethodSymbol>().SingleOrDefault();
+        _configuredAsyncDisposeMethod = configuredAsyncDisposableType
+            ?.GetMembers("DisposeAsync")
+            .OfType<IMethodSymbol>()
+            .SingleOrDefault(method => method.Parameters.Length == 0);
         _safeHandleReleaseMethod = safeHandleType
             ?.GetMembers("ReleaseHandle")
             .OfType<IMethodSymbol>()
@@ -85,7 +94,8 @@ internal sealed class DisposableContract
             compilation.GetTypeByMetadataName(DISPOSABLE_TYPE_NAME),
             compilation.GetTypeByMetadataName(ASYNC_DISPOSABLE_TYPE_NAME),
             compilation.GetTypeByMetadataName(SAFE_HANDLE_TYPE_NAME),
-            compilation.GetTypeByMetadataName(VALUE_TASK_TYPE_NAME));
+            compilation.GetTypeByMetadataName(VALUE_TASK_TYPE_NAME),
+            compilation.GetTypeByMetadataName(CONFIGURED_ASYNC_DISPOSABLE_TYPE_NAME));
     }
 
     /// <summary>
@@ -135,7 +145,9 @@ internal sealed class DisposableContract
     /// <returns>The result.</returns>
     internal bool IsAsynchronousRelease(IMethodSymbol method)
     {
-        return IsInterfaceContractMethod(method, AsyncDisposableType, DisposeAsyncMethod);
+        return IsInterfaceContractMethod(method, AsyncDisposableType, DisposeAsyncMethod)
+            || (_configuredAsyncDisposeMethod is not null
+                && SymbolEqualityComparer.Default.Equals(method.OriginalDefinition, _configuredAsyncDisposeMethod.OriginalDefinition));
     }
 
     /// <summary>

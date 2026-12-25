@@ -45,7 +45,60 @@ internal static class BorrowLifetimeBinder
             return false;
         }
 
-        foreach (var arg in creation.Arguments)
+        return TryCreateLeaveOpenBorrowCore(
+            targetSymbol,
+            creation.Constructor,
+            creation.Arguments,
+            invocation: null,
+            creation,
+            creationLocation,
+            contract,
+            state,
+            out created);
+    }
+
+    /// <summary>
+    /// Attempts to bind a <c>leaveOpen: true</c> wrapper factory call as an owned wrapper borrowing its underlying stream.
+    /// </summary>
+    /// <param name="targetSymbol">The target variable symbol.</param>
+    /// <param name="invocation">The factory invocation operation.</param>
+    /// <param name="creationLocation">The creation source location.</param>
+    /// <param name="contract">The compilation's disposal contract.</param>
+    /// <param name="state">The current lifetime object store.</param>
+    /// <param name="created">The created lifetime object when matched.</param>
+    /// <returns><see langword="true"/> when the invocation creates a conditional borrow wrapper.</returns>
+    internal static bool TryCreateLeaveOpenBorrow(
+        ISymbol targetSymbol,
+        IInvocationOperation invocation,
+        Location creationLocation,
+        DisposableContract contract,
+        LifetimeObjectStore state,
+        out LifetimeObject created)
+    {
+        return TryCreateLeaveOpenBorrowCore(
+            targetSymbol,
+            invocation.TargetMethod,
+            invocation.Arguments,
+            invocation,
+            creation: null,
+            creationLocation,
+            contract,
+            state,
+            out created);
+    }
+
+    private static bool TryCreateLeaveOpenBorrowCore(
+        ISymbol targetSymbol,
+        IMethodSymbol method,
+        in ImmutableArray<IArgumentOperation> arguments,
+        IInvocationOperation? invocation,
+        IObjectCreationOperation? creation,
+        Location creationLocation,
+        DisposableContract contract,
+        LifetimeObjectStore state,
+        out LifetimeObject created)
+    {
+        foreach (var arg in arguments)
         {
             if (arg.Parameter is null)
             {
@@ -55,20 +108,20 @@ internal static class BorrowLifetimeBinder
             if (LifetimeContractSemantics.TryGetEffectiveOwnedSpec(arg.Parameter, contract, out var ownedSpec, out var isExplicitOrBuiltIn)
                 && ownedSpec.ConditionParameter is not null
                 && !LifetimeContractSemantics.EvaluateParameterCondition(
-                    invocation: null,
+                    invocation,
                     creation,
                     ownedSpec.ConditionParameter,
                     ownedSpec.ExpectedValue,
-                    creation.Constructor))
+                    method))
             {
                 created = CreateBorrowObject(
                     targetSymbol,
                     creationLocation,
-                    creation.Constructor,
+                    method,
                     default,
-                    creation.Constructor,
-                    creation.Arguments,
-                    instance: null,
+                    method,
+                    arguments,
+                    invocation?.Instance,
                     contract,
                     state,
                     isConditionalBorrow: true,
@@ -263,7 +316,14 @@ internal static class BorrowLifetimeBinder
             return existing;
         }
 
-        var symbol = LifetimeOperationHelpers.GetReferencedSymbol(state.Resolve(hostOp));
+        var resolvedHost = state.Resolve(hostOp);
+        if (resolvedHost is IPropertyReferenceOperation { Property.IsStatic: false, Instance: { } propInstance, }
+            && state.TryResolveLifetimeObject(propInstance, out var instanceHost))
+        {
+            return instanceHost;
+        }
+
+        var symbol = LifetimeOperationHelpers.GetReferencedSymbol(resolvedHost);
         if (symbol is null)
         {
             return null;

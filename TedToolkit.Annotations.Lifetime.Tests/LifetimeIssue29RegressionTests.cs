@@ -565,6 +565,12 @@ internal sealed class LifetimeIssue29RegressionTests
                     Volatile.Write(ref _current, new MemoryStream());
                 }
 
+                public long PeekLength()
+                {
+                    var current = Volatile.Read(ref _current);
+                    return current?.Length ?? 0;
+                }
+
                 public void Dispose() => Volatile.Read(ref _current)?.Dispose();
             }
 
@@ -701,6 +707,9 @@ internal sealed class LifetimeIssue29RegressionTests
 
                 public void InterlockedExternalBorrowFieldHostViolation()
                 {
+                    using var directDisposeHost = new BorrowHost();
+                    Volatile.Read(ref directDisposeHost.BorrowedField)?.Dispose();
+
                     var holder = new BorrowHost();
                     var borrowed = Interlocked.Exchange(ref holder.BorrowedField, null);
                     holder.Dispose();
@@ -745,7 +754,7 @@ internal sealed class LifetimeIssue29RegressionTests
         await Assert.That(diagnostics.Count(d => d.Id == "TAL003")).IsEqualTo(1);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(3);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL006")).IsEqualTo(1);
-        await Assert.That(diagnostics.Count(d => d.Id == "TAL008")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL008")).IsEqualTo(2);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL009")).IsEqualTo(2);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL010")).IsEqualTo(0);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL011")).IsEqualTo(1);

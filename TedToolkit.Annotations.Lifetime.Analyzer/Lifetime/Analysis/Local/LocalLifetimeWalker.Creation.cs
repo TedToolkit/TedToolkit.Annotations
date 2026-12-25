@@ -73,6 +73,11 @@ internal sealed partial class LocalLifetimeWalker
                 break;
 
             case IInvocationOperation invocation:
+                if (LifetimeOperationHelpers.IsVolatileRead(invocation))
+                {
+                    return TryCreateFromVolatileRead(targetSymbol, invocation, creationLocation, out created);
+                }
+
                 if (TryCreateFromInterlocked(targetSymbol, invocation, creationLocation, isUsing, out created))
                 {
                     return true;
@@ -260,7 +265,7 @@ internal sealed partial class LocalLifetimeWalker
                 break;
 
             case IInvocationOperation invocation when LifetimeContractSemantics.IsReturnOwned(invocation.TargetMethod, contract):
-                if (ShouldSkipDiscardedInterlocked(invocation))
+                if (IsNonOwnedAtomicInvocation(invocation))
                 {
                     break;
                 }
@@ -289,6 +294,7 @@ internal sealed partial class LocalLifetimeWalker
         }
 
         if (resolved is IInvocationOperation invocation
+            && !IsNonOwnedAtomicInvocation(invocation)
             && LifetimeContractSemantics.IsReturnOwned(invocation.TargetMethod, contract))
         {
             isAnnotated = LifetimeContractSemantics.HasOwnedAttribute(invocation.TargetMethod)
@@ -303,7 +309,13 @@ internal sealed partial class LocalLifetimeWalker
 
     private void ReportDirectBorrowedRelease(IInvocationOperation operation)
     {
-        switch (State.Resolve(operation.Instance))
+        var instanceOp = State.Resolve(operation.Instance);
+        if (instanceOp is IInvocationOperation volatileRead && LifetimeOperationHelpers.IsVolatileRead(volatileRead))
+        {
+            instanceOp = State.Resolve(volatileRead.Arguments[0].Value);
+        }
+
+        switch (instanceOp)
         {
             case IInvocationOperation inv
                 when LifetimeContractSemantics.TryGetEffectiveBorrowSpec(inv.TargetMethod, contract, out _, out var isInvAnnotated)
@@ -375,6 +387,41 @@ internal sealed partial class LocalLifetimeWalker
             && TryCreateFromExpression(targetSym, value, value.Syntax.GetLocation(), isUsing: false, out resolved);
     }
 
+    private bool TryCreateFromVolatileRead(
+        ISymbol targetSymbol,
+        IInvocationOperation invocation,
+        Location creationLocation,
+        out LifetimeObject created)
+    {
+        if (LifetimeControlFlow.UnwrapConversions(invocation.Arguments[0].Value) is IFieldReferenceOperation fieldRef)
+        {
+            if (LifetimeContractSemantics.TryGetBorrowSpec(fieldRef.Field, out var fieldBorrow))
+            {
+                created = CreateFieldBorrow(targetSymbol, creationLocation, fieldRef, fieldBorrow, isAnnotatedOverride: true);
+                return true;
+            }
+
+            if (ShouldDefaultFieldReadToBorrow(fieldRef)
+                && LifetimeDefaults.TryGetDefaultFieldBorrowSpec(
+                    fieldRef.Field,
+                    contract,
+                    out var defaultBorrow,
+                    out var isFieldAnnotated))
+            {
+                created = CreateFieldBorrow(
+                    targetSymbol,
+                    creationLocation,
+                    fieldRef,
+                    defaultBorrow,
+                    isAnnotatedOverride: isFieldAnnotated);
+                return true;
+            }
+        }
+
+        created = null!;
+        return false;
+    }
+
     private bool TryCreateFromInterlocked(
         ISymbol targetSymbol,
         IInvocationOperation invocation,
@@ -382,37 +429,6 @@ internal sealed partial class LocalLifetimeWalker
         bool isUsing,
         out LifetimeObject created)
     {
-        if (LifetimeOperationHelpers.IsVolatileRead(invocation))
-        {
-            if (LifetimeControlFlow.UnwrapConversions(invocation.Arguments[0].Value) is IFieldReferenceOperation fieldRef)
-            {
-                if (LifetimeContractSemantics.TryGetBorrowSpec(fieldRef.Field, out var fieldBorrow))
-                {
-                    created = CreateFieldBorrow(targetSymbol, creationLocation, fieldRef, fieldBorrow, isAnnotatedOverride: true);
-                    return true;
-                }
-
-                if (ShouldDefaultFieldReadToBorrow(fieldRef)
-                    && LifetimeDefaults.TryGetDefaultFieldBorrowSpec(
-                        fieldRef.Field,
-                        contract,
-                        out var defaultBorrow,
-                        out var isFieldAnnotated))
-                {
-                    created = CreateFieldBorrow(
-                        targetSymbol,
-                        creationLocation,
-                        fieldRef,
-                        defaultBorrow,
-                        isAnnotatedOverride: isFieldAnnotated);
-                    return true;
-                }
-            }
-
-            created = null!;
-            return false;
-        }
-
         var isExchange = LifetimeOperationHelpers.IsInterlockedExchange(invocation);
         var isCompareExchange = LifetimeOperationHelpers.IsInterlockedCompareExchange(invocation);
         if (!isExchange && !isCompareExchange)
@@ -525,7 +541,7 @@ internal sealed partial class LocalLifetimeWalker
             isFromAnnotatedOrBuiltIn: isAnnotatedOverride);
     }
 
-    private bool ShouldSkipDiscardedInterlocked(IInvocationOperation invocation)
+    private bool IsNonOwnedAtomicInvocation(IInvocationOperation invocation)
     {
         if (LifetimeOperationHelpers.IsVolatileRead(invocation))
         {

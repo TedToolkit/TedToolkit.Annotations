@@ -9,6 +9,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.FlowAnalysis;
 using Microsoft.CodeAnalysis.Operations;
 
+using TedToolkit.Annotations.Analyzer.Lifetime.Analysis.Members;
 using TedToolkit.Annotations.Analyzer.Lifetime.Contracts;
 
 namespace TedToolkit.Annotations.Analyzer.Lifetime.Analysis.Local;
@@ -85,9 +86,7 @@ internal static class LocalFunctionReleaseAnalysis
         public override void VisitInvocation(IInvocationOperation operation)
         {
             base.VisitInvocation(operation);
-            if ((contract.IsSynchronousRelease(operation.TargetMethod)
-                    || contract.IsAsynchronousRelease(operation.TargetMethod)
-                    || LifetimeContractSemantics.IsReleaseMethod(operation.TargetMethod))
+            if (OwnedMemberLifetimeAnalysis.IsReleaseInvocation(operation.TargetMethod, contract)
                 && LifetimeOperationHelpers.GetReferencedLocal(operation.Instance) is { } instanceLocal)
             {
                 released.Add(instanceLocal);
@@ -103,6 +102,22 @@ internal static class LocalFunctionReleaseAnalysis
                     released.Add(argLocal);
                 }
             }
+        }
+
+        /// <summary>
+        /// Gets or performs VisitPropertyReference.
+        /// </summary>
+        /// <param name="operation">The operation.</param>
+        public override void VisitPropertyReference(IPropertyReferenceOperation operation)
+        {
+            base.VisitPropertyReference(operation);
+            if (!OwnedMemberLifetimeAnalysis.IsReleaseProperty(operation.Property)
+                || LifetimeOperationHelpers.GetReferencedLocal(operation.Instance) is not { } instanceLocal)
+            {
+                return;
+            }
+
+            released.Add(instanceLocal);
         }
     }
 }

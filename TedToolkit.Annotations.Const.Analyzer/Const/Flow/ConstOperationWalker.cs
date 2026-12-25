@@ -280,7 +280,7 @@ internal sealed class ConstOperationWalker(
 
     private void AnalyzeUnsafeReadOnlyReferences(IInvocationOperation invocation)
     {
-        var isUnsafeApi = invocation.TargetMethod.ContainingType.ToDisplayString()
+        var isUnsafeApi = invocation.TargetMethod.ContainingType?.ToDisplayString()
             == "System.Runtime.CompilerServices.Unsafe";
         if (!isUnsafeApi && !invocation.TargetMethod.IsExtern)
         {
@@ -376,12 +376,23 @@ internal sealed class ConstOperationWalker(
 
     private static uint GetAvailableDepths(ISymbol calledContract)
     {
+        uint depths = 0;
         if (TryGetAccessorDepths(calledContract, out var accessorDepths))
         {
-            return accessorDepths;
+            depths = accessorDepths;
+        }
+        else if (ConstContractResolver.TryGetConstDepths(calledContract, out var resolvedDepths))
+        {
+            depths = resolvedDepths;
         }
 
-        return ConstContractResolver.TryGetConstDepths(calledContract, out var resolvedDepths) ? resolvedDepths : 0;
+        if (ConstContractResolver.GetExtensionReceiverParameter(calledContract) is { } extReceiver
+            && ConstContractResolver.TryGetConstDepths(extReceiver, out var extReceiverDepths))
+        {
+            depths |= extReceiverDepths >> 1;
+        }
+
+        return depths;
     }
 
     private static uint GetRequiredCallDepths(
@@ -634,7 +645,22 @@ internal sealed class ConstOperationWalker(
             return true;
         }
 
-        return ConstContractResolver.TryGetConstDepths(symbol, out depths);
+        var found = ConstContractResolver.TryGetConstDepths(symbol, out depths);
+        if (symbol is IParameterSymbol parameter
+            && IsOwningExtensionReceiver(parameter)
+            && TryGetProtectedDepths(owningSymbol, out var ownerDepths))
+        {
+            depths |= ownerDepths << 1;
+            found = true;
+        }
+
+        return found;
+    }
+
+    private bool IsOwningExtensionReceiver(IParameterSymbol parameter)
+    {
+        return ConstContractResolver.GetExtensionReceiverParameter(owningSymbol) is { } extReceiver
+            && SymbolEqualityComparer.Default.Equals(extReceiver, parameter);
     }
 
     private static bool TryGetAccessorDepths(ISymbol symbol, out uint depths)

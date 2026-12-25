@@ -333,7 +333,22 @@ internal sealed partial class LocalLifetimeWalker(
     {
         base.VisitInvocation(operation);
 
-        if (!CheckInstanceRelease(operation))
+        var extReceiver = LifetimeContractSemantics.GetExtensionReceiverParameter(operation.TargetMethod);
+        if (operation.Instance is not null
+            && extReceiver is not null
+            && LifetimeContractSemantics.IsEscapingDelegateParameter(extReceiver))
+        {
+            CallbackEscapeChecker.Check(
+                operation.Instance,
+                State,
+                graph,
+                mode,
+                isAnnotatedBoundary: LifetimeContractSemantics.HasOwnedAttribute(extReceiver),
+                _diagnostics);
+        }
+
+        if (!CheckInstanceRelease(operation)
+            && !TryConsumeExtensionReceiver(operation.TargetMethod, operation.Instance, operation))
         {
             ReportReferencedUse(operation.Instance, operation.Syntax.GetLocation());
         }
@@ -424,6 +439,11 @@ internal sealed partial class LocalLifetimeWalker(
     public override void VisitPropertyReference(IPropertyReferenceOperation operation)
     {
         base.VisitPropertyReference(operation);
+        if (TryHandleExtensionPropertyReceiver(operation))
+        {
+            return;
+        }
+
         ReportReferencedUse(operation.Instance, operation.Syntax.GetLocation());
     }
 
@@ -726,7 +746,8 @@ internal sealed partial class LocalLifetimeWalker(
     {
         var isSync = contract.IsSynchronousRelease(operation.TargetMethod);
         var isAsync = contract.IsAsynchronousRelease(operation.TargetMethod);
-        var isCustomRelease = LifetimeContractSemantics.IsReleaseMethod(operation.TargetMethod);
+        var isCustomRelease = LifetimeContractSemantics.IsReleaseMethod(operation.TargetMethod)
+            || LifetimeContractSemantics.HasReleaseExtensionReceiver(operation.TargetMethod);
         var hasBound = TryResolveBoundResources(State, operation.Instance, out var boundResources, out var targetName)
             && targetName is not null;
         var isReleasedByMatch = !isSync && !isAsync && !isCustomRelease
@@ -740,7 +761,7 @@ internal sealed partial class LocalLifetimeWalker(
 
         if (!hasBound || targetName is null)
         {
-            ReportDirectBorrowedRelease(operation);
+            ReportDirectBorrowedConsumption(operation.Instance, operation.Syntax.GetLocation());
             return true;
         }
 
@@ -780,6 +801,44 @@ internal sealed partial class LocalLifetimeWalker(
             resource.RegisterPendingAsyncDispose(operation.Syntax.GetLocation());
         }
 
+        return true;
+    }
+
+    private bool TryHandleExtensionPropertyReceiver(IPropertyReferenceOperation operation)
+    {
+        if (operation.Instance is null)
+        {
+            return false;
+        }
+
+        if (!LifetimeContractSemantics.HasReleaseExtensionReceiver(operation.Property))
+        {
+            return TryConsumeExtensionReceiver(operation.Property, operation.Instance, operation);
+        }
+
+        ConsumeArgument(
+            operation.Instance,
+            operation,
+            isReleaseSink: true,
+            isSwapRef: false,
+            isAnnotatedBoundary: true);
+        return true;
+    }
+
+    private bool TryConsumeExtensionReceiver(ISymbol member, IOperation? instance, IOperation callSite)
+    {
+        if (instance is null
+            || !LifetimeContractSemantics.TryGetTransferredExtensionReceiver(member, out var extReceiver))
+        {
+            return false;
+        }
+
+        ConsumeArgument(
+            instance,
+            callSite,
+            isReleaseSink: false,
+            isSwapRef: extReceiver.RefKind == RefKind.Ref,
+            isAnnotatedBoundary: true);
         return true;
     }
 

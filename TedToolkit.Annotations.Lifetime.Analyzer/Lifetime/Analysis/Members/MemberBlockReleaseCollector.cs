@@ -174,6 +174,19 @@ internal sealed class MemberBlockReleaseCollector(
         overwrites?.Add((targetMember, operation.Arguments[0].Value.Syntax.GetLocation()));
     }
 
+    /// <inheritdoc />
+    public override void VisitPropertyReference(IPropertyReferenceOperation operation)
+    {
+        base.VisitPropertyReference(operation);
+        if (!OwnedMemberLifetimeAnalysis.IsReleaseProperty(operation.Property)
+            || ResolveMember(operation.Instance) is not { } instanceMember)
+        {
+            return;
+        }
+
+        RecordRelease(instanceMember, operation.Syntax.GetLocation());
+    }
+
     private void RecordRelease(ISymbol member, Location location)
     {
         if (released.Released.Add(member))

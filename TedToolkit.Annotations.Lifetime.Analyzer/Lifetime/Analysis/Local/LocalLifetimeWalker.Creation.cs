@@ -116,8 +116,9 @@ internal sealed partial class LocalLifetimeWalker
                         return true;
                     }
 
+                    var hasBorrowedExtReceiver = LifetimeContractSemantics.HasBorrowedExtensionReceiver(invocation.TargetMethod);
                     var borrowedInputs = LifetimeContractSemantics.GetBorrowedInputParameters(invocation.TargetMethod);
-                    if (borrowedInputs.Length > 0)
+                    if (hasBorrowedExtReceiver || borrowedInputs.Length > 0)
                     {
                         created = BorrowLifetimeBinder.CreateBorrowObject(
                             targetSymbol,
@@ -307,9 +308,9 @@ internal sealed partial class LocalLifetimeWalker
         return false;
     }
 
-    private void ReportDirectBorrowedRelease(IInvocationOperation operation)
+    private void ReportDirectBorrowedConsumption(IOperation? target, Location reportLocation)
     {
-        var instanceOp = State.Resolve(operation.Instance);
+        var instanceOp = State.Resolve(target);
         if (instanceOp is IInvocationOperation volatileRead && LifetimeOperationHelpers.IsVolatileRead(volatileRead))
         {
             instanceOp = State.Resolve(volatileRead.Arguments[0].Value);
@@ -322,20 +323,18 @@ internal sealed partial class LocalLifetimeWalker
                     && (mode != LifetimeAnalysisMode.AnnotatedOnly || isInvAnnotated):
                 _diagnostics.ReportRelease(
                     LifetimeTransitionResultType.BORROWED,
-                    operation.Syntax.GetLocation(),
+                    reportLocation,
                     inv.TargetMethod.Name,
                     inv.Syntax.GetLocation());
                 break;
 
             case IPropertyReferenceOperation propRef
-                when LifetimeContractSemantics.TryGetBorrowSpec(propRef.Property, out _)
-                    || (!LifetimeContractSemantics.IsOwnedProperty(propRef.Property)
-                        && !LifetimeOperationHelpers.IsCurrentInstanceReference(propRef.Instance, owningMethod?.ContainingType)
-                        && LifetimeContractSemantics.TryGetEffectiveBorrowSpec(propRef.Property, contract, out _, out var isPropAnnotated)
-                        && (mode != LifetimeAnalysisMode.AnnotatedOnly || isPropAnnotated)):
+                when !ShouldSuppressSelfPropertyBorrow(propRef)
+                    && LifetimeContractSemantics.TryGetEffectiveBorrowSpec(propRef.Property, contract, out _, out var isPropAnnotated)
+                    && (mode != LifetimeAnalysisMode.AnnotatedOnly || isPropAnnotated):
                 _diagnostics.ReportRelease(
                     LifetimeTransitionResultType.BORROWED,
-                    operation.Syntax.GetLocation(),
+                    reportLocation,
                     propRef.Property.Name,
                     propRef.Syntax.GetLocation());
                 break;
@@ -347,7 +346,7 @@ internal sealed partial class LocalLifetimeWalker
                         && (mode != LifetimeAnalysisMode.AnnotatedOnly || isFieldAnnotated)):
                 _diagnostics.ReportRelease(
                     LifetimeTransitionResultType.BORROWED,
-                    operation.Syntax.GetLocation(),
+                    reportLocation,
                     fieldRef.Field.Name,
                     fieldRef.Syntax.GetLocation());
                 break;

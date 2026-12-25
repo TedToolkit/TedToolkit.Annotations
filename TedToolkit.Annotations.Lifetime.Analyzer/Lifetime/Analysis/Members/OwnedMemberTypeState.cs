@@ -265,11 +265,12 @@ internal sealed class OwnedMemberTypeState
                     IPropertySymbol property => property.Type,
                     _ => ((IParameterSymbol)member).Type,
                 };
+                var memberLocation = member.Locations.FirstOrDefault() ?? Location.None;
                 if (!HasRequiredReleaseContract(memberType))
                 {
                     reportDiagnostic(Diagnostic.Create(
                         LifetimeDiagnostics.OwnedMemberRequiresReleaseContract,
-                        member.Locations[0],
+                        memberLocation,
                         _type.Name,
                         member.Name));
                 }
@@ -277,7 +278,7 @@ internal sealed class OwnedMemberTypeState
                 {
                     reportDiagnostic(Diagnostic.Create(
                         LifetimeDiagnostics.OwnedMemberNotReleased,
-                        member.Locations[0],
+                        memberLocation,
                         member.Name));
                 }
             }

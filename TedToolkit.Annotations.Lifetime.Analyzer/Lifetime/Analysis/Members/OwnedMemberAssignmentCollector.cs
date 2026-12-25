@@ -166,6 +166,20 @@ internal sealed class OwnedMemberAssignmentCollector(
         OwnedFields.Add(fieldRef.Field);
     }
 
+    /// <inheritdoc />
+    public override void VisitPropertyReference(IPropertyReferenceOperation operation)
+    {
+        base.VisitPropertyReference(operation);
+        if (!OwnedMemberLifetimeAnalysis.IsReleaseProperty(operation.Property)
+            || LifetimeOperationHelpers.GetReferencedParameter(operation.Instance) is not { } releasedParam
+            || !primaryOwnedParameters.Contains(releasedParam))
+        {
+            return;
+        }
+
+        TransferredParameters.Add(releasedParam);
+    }
+
     private void TrackPrimaryParameterTransfer(IOperation value)
     {
         if (LifetimeOperationHelpers.GetReferencedParameter(value) is not { } param

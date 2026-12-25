@@ -155,7 +155,20 @@ internal static class OwnedMemberLifetimeAnalysis
     {
         return contract.IsSynchronousRelease(method)
             || contract.IsAsynchronousRelease(method)
-            || LifetimeContractSemantics.IsReleaseMethod(method);
+            || LifetimeContractSemantics.IsReleaseMethod(method)
+            || LifetimeContractSemantics.HasReleaseExtensionReceiver(method)
+            || LifetimeContractSemantics.TryGetTransferredExtensionReceiver(method, out _);
+    }
+
+    /// <summary>
+    /// Determines whether accessing <paramref name="property"/> releases an owned extension receiver.
+    /// </summary>
+    /// <param name="property">The accessed property.</param>
+    /// <returns><see langword="true"/> if the property acts as a release call.</returns>
+    internal static bool IsReleaseProperty(IPropertySymbol property)
+    {
+        return LifetimeContractSemantics.HasReleaseExtensionReceiver(property)
+            || LifetimeContractSemantics.TryGetTransferredExtensionReceiver(property, out _);
     }
 
     /// <summary>

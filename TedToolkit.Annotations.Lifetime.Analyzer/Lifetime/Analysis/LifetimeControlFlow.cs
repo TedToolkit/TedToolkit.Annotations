@@ -9,6 +9,8 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.FlowAnalysis;
 using Microsoft.CodeAnalysis.Operations;
 
+using TedToolkit.Annotations.Analyzer.Lifetime.Contracts;
+
 namespace TedToolkit.Annotations.Analyzer.Lifetime.Analysis;
 
 /// <summary>
@@ -440,13 +442,10 @@ internal static class LifetimeControlFlow
             return true;
         }
 
-        if (inputType is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T, TypeArguments.Length: 1, } n)
-        {
-            inputType = n.TypeArguments[0];
-        }
-
-        return SymbolEqualityComparer.Default.Equals(
-            inputType.WithNullableAnnotation(NullableAnnotation.None),
-            matchedType.WithNullableAnnotation(NullableAnnotation.None));
+        var unwrappedInput = LifetimeDefaults.UnwrapNullable(inputType);
+        var unwrappedMatched = LifetimeDefaults.UnwrapNullable(matchedType);
+        return unwrappedInput is not null
+            && unwrappedMatched is not null
+            && SymbolEqualityComparer.Default.Equals(unwrappedInput, unwrappedMatched);
     }
 }

@@ -505,17 +505,18 @@ internal static class LocalLifetimeAnalysis
         var isPrimaryConstructor = owningMethod.MethodKind == MethodKind.Constructor
             && owningMethod.DeclaringSyntaxReferences.Any(r => r.GetSyntax() is TypeDeclarationSyntax);
 
-        foreach (var parameter in owningMethod.Parameters)
+        void TrackParameter(IParameterSymbol parameter, bool isReleaseMethodReceiver)
         {
             if (parameter.RefKind == RefKind.Out)
             {
-                continue;
+                return;
             }
 
-            // [Release] parameters are terminal drop sinks; do not track them as leak obligations inside the method.
-            if (LifetimeContractSemantics.IsReleaseParameter(parameter))
+            // [Release] parameters (and extension receivers of [Release] methods) are terminal drop sinks;
+            // do not track them as leak or borrow obligations inside the method.
+            if (isReleaseMethodReceiver || LifetimeContractSemantics.IsReleaseParameter(parameter))
             {
-                continue;
+                return;
             }
 
             // [Owned] delegate parameters express escaping callbacks (checked at call sites), not disposable obligations inside the callee.
@@ -523,7 +524,7 @@ internal static class LocalLifetimeAnalysis
             {
                 if (isPrimaryConstructor)
                 {
-                    continue;
+                    return;
                 }
 
                 var location = parameter.Locations.FirstOrDefault() ?? Location.None;
@@ -536,7 +537,7 @@ internal static class LocalLifetimeAnalysis
                     isFromAnnotatedOrBuiltIn: true,
                     requiresRelease: parameter.RefKind != RefKind.Ref);
                 store.Set(parameter, obj);
-                continue;
+                return;
             }
 
             if (LifetimeDefaults.IsResourceType(parameter.Type, contract)
@@ -558,6 +559,16 @@ internal static class LocalLifetimeAnalysis
                     isFromAnnotatedOrBuiltIn: isFromAnnotated);
                 store.Set(parameter, obj);
             }
+        }
+
+        foreach (var parameter in owningMethod.Parameters)
+        {
+            TrackParameter(parameter, isReleaseMethodReceiver: false);
+        }
+
+        if (LifetimeContractSemantics.GetExtensionReceiverParameter(owningMethod) is { } extReceiver)
+        {
+            TrackParameter(extReceiver, isReleaseMethodReceiver: LifetimeContractSemantics.IsReleaseMethod(owningMethod));
         }
 
         return store;

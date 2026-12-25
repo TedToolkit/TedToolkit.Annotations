@@ -964,6 +964,126 @@ internal sealed class ConstMutationAnalyzerTests
         ]);
     }
 
+    /// <summary>
+    /// Verifies C# 14 <c>extension(...)</c> blocks and invocations do not crash the const analyzer.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test operation.</returns>
+    [Test]
+    public async Task Should_handle_csharp14_extension_blocks_without_crashing()
+    {
+        var diagnostics = await AnalyzeAsync("""
+            using System;
+
+            public static class GuardExtensions
+            {
+                extension(InvalidOperationException)
+                {
+                    public static void ThrowIf(bool condition, string message)
+                    {
+                        if (condition)
+                        {
+                            throw new InvalidOperationException(message);
+                        }
+                    }
+                }
+
+                extension(string value)
+                {
+                    public int SafeLength => value.Length;
+                }
+            }
+
+            public sealed class Caller
+            {
+                public int Check(bool invalid, string text)
+                {
+                    InvalidOperationException.ThrowIf(invalid, "invalid");
+                    return text.SafeLength;
+                }
+            }
+            """).ConfigureAwait(false);
+
+        await Assert.That(diagnostics).IsEmpty();
+    }
+
+    /// <summary>
+    /// Verifies C# 14 extension block const contracts across call sites and extension bodies.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test operation.</returns>
+    [Test]
+    public async Task Should_enforce_const_contracts_on_csharp14_extension_blocks()
+    {
+        var diagnostics = await AnalyzeAsync("""
+            using TedToolkit.Annotations.Const;
+
+            public sealed class Box
+            {
+                public int Value;
+
+                public void Mutate() => Value = 1;
+            }
+
+            public static class BoxExtensions
+            {
+                extension(Box box)
+                {
+                    [Const]
+                    public int Read() => box.Value;
+
+                    [Const]
+                    public void BadMutate() => box.Value = 1;
+
+                    [Const(ConstDepth.DEPTH0)]
+                    public void BadCallMutating() => box.Mutate();
+
+                    public int BadGetter
+                    {
+                        get
+                        {
+                            box.Value = 1;
+                            return box.Value;
+                        }
+                    }
+                }
+
+                extension([Const] Box box)
+                {
+                    public int ReadConstParam() => box.Value;
+
+                    public int ConstParamProp => box.Value;
+
+                    [Const]
+                    public void BadBoth() => box.Value = 1;
+                }
+
+                extension([Const(ConstDepth.DEPTH1)] Box box)
+                {
+                    public int ReadDepth1() => box.Value;
+                }
+
+                extension([Const(ConstDepth.DEPTH0)] Box box)
+                {
+                    public int ReadDepth0Only() => box.Value;
+                }
+            }
+
+            public sealed class Caller
+            {
+                public void Check([Const] Box b, [Const(ConstDepth.DEPTH1)] Box b1)
+                {
+                    _ = b.Read();
+                    _ = b.ReadConstParam();
+                    _ = b.ConstParamProp;
+                    _ = b1.ReadDepth1();
+                    _ = b1.ReadDepth0Only();
+                }
+            }
+            """).ConfigureAwait(false);
+
+        await Assert.That(diagnostics.Count(d => d.Id == ConstMutationAnalyzer.DIAGNOSTIC_ID)).IsEqualTo(3);
+        await Assert.That(diagnostics.Count(d => d.Id == ConstMutationAnalyzer.SOURCE_CALL_DIAGNOSTIC_ID)).IsEqualTo(2);
+    }
+
     private static async Task<ImmutableArray<Diagnostic>> AnalyzeAsync(string source, bool enableConstAnalysis = true)
     {
         var compilation = CSharpCompilation.Create(

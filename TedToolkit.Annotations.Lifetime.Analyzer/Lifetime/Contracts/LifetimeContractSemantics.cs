@@ -457,6 +457,66 @@ internal static class LifetimeContractSemantics
     }
 
     /// <summary>
+    /// Returns the extension receiver parameter when <paramref name="member"/> is an instance member of a C# 14 extension block.
+    /// </summary>
+    /// <param name="member">The method or property to inspect.</param>
+    /// <returns>The extension receiver parameter, or <see langword="null"/>.</returns>
+    internal static IParameterSymbol? GetExtensionReceiverParameter(ISymbol member)
+    {
+        if (member is not (IMethodSymbol or IPropertySymbol)
+            || member.IsStatic
+            || member.ContainingType is not { IsExtension: true, ExtensionParameter: { } receiver, })
+        {
+            return null;
+        }
+
+        return receiver;
+    }
+
+    /// <summary>
+    /// Determines whether <paramref name="member"/> is an instance member of a C# 14 extension block
+    /// whose receiver parameter carries <c>[Borrow]</c>.
+    /// </summary>
+    /// <param name="member">The method or property to inspect.</param>
+    /// <returns><see langword="true"/> if the extension receiver is a non-delegate <c>[Borrow]</c> parameter.</returns>
+    internal static bool HasBorrowedExtensionReceiver(ISymbol member)
+    {
+        return GetExtensionReceiverParameter(member) is { Type.TypeKind: not TypeKind.Delegate, } receiver
+            && HasBorrowAttribute(receiver);
+    }
+
+    /// <summary>
+    /// Determines whether <paramref name="member"/> is an instance member of a C# 14 extension block
+    /// whose receiver parameter is a <c>[Release]</c> sink.
+    /// </summary>
+    /// <param name="member">The method or property to inspect.</param>
+    /// <returns><see langword="true"/> if the extension receiver is a release parameter.</returns>
+    internal static bool HasReleaseExtensionReceiver(ISymbol member)
+    {
+        return GetExtensionReceiverParameter(member) is { } receiver
+            && IsReleaseParameter(receiver);
+    }
+
+    /// <summary>
+    /// Attempts to resolve a non-delegate <c>[Owned]</c> extension receiver parameter for <paramref name="member"/>.
+    /// </summary>
+    /// <param name="member">The method or property to inspect.</param>
+    /// <param name="receiver">The resolved extension receiver parameter.</param>
+    /// <returns><see langword="true"/> if the extension receiver unconditionally transfers ownership.</returns>
+    internal static bool TryGetTransferredExtensionReceiver(ISymbol member, out IParameterSymbol receiver)
+    {
+        if (GetExtensionReceiverParameter(member) is { Type.TypeKind: not TypeKind.Delegate, } extReceiver
+            && IsTransferredInput(extReceiver))
+        {
+            receiver = extReceiver;
+            return true;
+        }
+
+        receiver = null!;
+        return false;
+    }
+
+    /// <summary>
     /// Returns all non-delegate, non-<see langword="out"/> parameters of <paramref name="method"/> marked with <c>[Borrow]</c>.
     /// </summary>
     /// <param name="method">The method or constructor.</param>
@@ -638,7 +698,7 @@ internal static class LifetimeContractSemantics
             }
         }
 
-        if (method.ContainingType is null)
+        if (method.ContainingType is null or { IsExtension: true, })
         {
             yield break;
         }
@@ -674,7 +734,7 @@ internal static class LifetimeContractSemantics
             }
         }
 
-        if (property.ContainingType is null)
+        if (property.ContainingType is null or { IsExtension: true, })
         {
             yield break;
         }

@@ -134,7 +134,7 @@ internal static class LifetimeContractValidator
 
         reportDiagnostic(Diagnostic.Create(
             LifetimeDiagnostics.InvalidLifetimeContract,
-            method.Locations[0],
+            method.Locations.FirstOrDefault() ?? Location.None,
             method.Name));
     }
 
@@ -155,7 +155,7 @@ internal static class LifetimeContractValidator
 
         reportDiagnostic(Diagnostic.Create(
             LifetimeDiagnostics.InvalidLifetimeContract,
-            parameter.Locations[0],
+            parameter.Locations.FirstOrDefault() ?? Location.None,
             parameter.Name));
     }
 
@@ -421,6 +421,8 @@ internal static class LifetimeContractValidator
 
     private static Location GetLocation(AttributeData attribute, ISymbol symbol)
     {
-        return attribute.ApplicationSyntaxReference?.GetSyntax().GetLocation() ?? symbol.Locations[0];
+        return attribute.ApplicationSyntaxReference?.GetSyntax().GetLocation()
+            ?? symbol.Locations.FirstOrDefault()
+            ?? Location.None;
     }
 }

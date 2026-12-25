@@ -167,7 +167,7 @@ internal static class LifetimeOperationHelpers
     /// <returns><see langword="true"/> if <paramref name="operation"/> targets the current instance of <paramref name="ownerType"/>.</returns>
     internal static bool IsCurrentInstanceReference(IOperation? operation, INamedTypeSymbol? ownerType)
     {
-        if (ownerType is null)
+        if (ownerType is null or { IsExtension: true, })
         {
             return false;
         }

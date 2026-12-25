@@ -133,6 +133,12 @@ internal static class LifetimeControlFlow
                     evaluated = tryEvaluateBranch(block.BranchValue);
                 }
 
+                if (evaluated is null
+                    && block.BranchValue?.ConstantValue is { HasValue: true, Value: bool constantBranch, })
+                {
+                    evaluated = constantBranch;
+                }
+
                 if (evaluated is { } branchValue)
                 {
                     var takeConditional = (block.ConditionKind == ControlFlowConditionKind.WhenTrue && branchValue)

@@ -760,4 +760,98 @@ internal sealed class LifetimeIssue29RegressionTests
         await Assert.That(diagnostics.Count(d => d.Id == "TAL011")).IsEqualTo(1);
         await Assert.That(diagnostics.Count(d => d.Id == "TAL013")).IsEqualTo(1);
     }
+
+    /// <summary>
+    /// Verifies lock-free CAS rotation loops, standalone pattern-matched nullable factories,
+    /// <c>is var</c> non-null-check behavior, inferred <c>Volatile.Write</c> fields, and ternary <c>Volatile.Read</c>.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test.</returns>
+    [Test]
+    public async Task Should_cover_cas_loop_pattern_factories_and_inferred_volatile_fields()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+            using System.Threading;
+            using TedToolkit.Annotations.Lifetime;
+
+            public sealed class CasLoopOwner : IDisposable
+            {
+                [Owned]
+                private MemoryStream? _current;
+
+                public void RotateLoop()
+                {
+                    var candidate = new MemoryStream();
+                    while (true)
+                    {
+                        var cur = Volatile.Read(ref _current);
+                        var prev = Interlocked.CompareExchange(ref _current, candidate, cur);
+                        if (ReferenceEquals(prev, cur))
+                        {
+                            prev?.Dispose();
+                            break;
+                        }
+                    }
+                }
+
+                public void Dispose() => Interlocked.Exchange(ref _current, null)?.Dispose();
+            }
+
+            public sealed class VolatileInferredNoDispose
+            {
+                private MemoryStream? _inferred;
+
+                public VolatileInferredNoDispose() => Volatile.Write(ref _inferred, new MemoryStream());
+            }
+
+            public sealed class TernaryVolatileReadOwner : IDisposable
+            {
+                [Owned]
+                private MemoryStream? _a = new();
+
+                [Owned]
+                private MemoryStream? _b = new();
+
+                public long ReadEither(bool flag)
+                {
+                    var chosen = flag ? Volatile.Read(ref _a) : Volatile.Read(ref _b);
+                    return chosen?.Length ?? 0;
+                }
+
+                public void Dispose()
+                {
+                    _a?.Dispose();
+                    _b?.Dispose();
+                }
+            }
+
+            public sealed class PatternFactoryC
+            {
+                private static MemoryStream? TryMake(bool create) => create ? new MemoryStream() : null;
+
+                public void PatternValid(bool create)
+                {
+                    if (TryMake(create) is { } s)
+                    {
+                        s.Dispose();
+                    }
+                }
+
+                public void IsVarDoesNotRelease(bool create)
+                {
+                    if (TryMake(create) is var x)
+                    {
+                        _ = x;
+                    }
+                }
+            }
+            """;
+
+        var diagnostics = await LifetimeAnalyzerTestHelper.AnalyzeAsync(source).ConfigureAwait(false);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL012")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL004")).IsEqualTo(1);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL003")).IsEqualTo(0);
+        await Assert.That(diagnostics.Count(d => d.Id == "TAL006")).IsEqualTo(0);
+    }
 }

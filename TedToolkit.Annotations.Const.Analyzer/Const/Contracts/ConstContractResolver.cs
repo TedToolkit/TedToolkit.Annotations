@@ -90,7 +90,24 @@ internal static class ConstContractResolver
     /// <returns><see langword="true"/> when the method is <c>AsConst.Local</c>.</returns>
     internal static bool IsConstLocal(IMethodSymbol method)
     {
-        return method.Name == "Local" && method.ContainingType.ToDisplayString() == EXPLICIT_TYPE_NAME;
+        return method.Name == "Local" && method.ContainingType?.ToDisplayString() == EXPLICIT_TYPE_NAME;
+    }
+
+    /// <summary>
+    /// Returns the extension receiver parameter when <paramref name="member"/> is an instance member of a C# 14 extension block.
+    /// </summary>
+    /// <param name="member">The method or property to inspect.</param>
+    /// <returns>The extension receiver parameter, or <see langword="null"/>.</returns>
+    internal static IParameterSymbol? GetExtensionReceiverParameter(ISymbol member)
+    {
+        if (member is not (IMethodSymbol or IPropertySymbol)
+            || member.IsStatic
+            || member.ContainingType is not { IsExtension: true, ExtensionParameter: { } receiver, })
+        {
+            return null;
+        }
+
+        return receiver;
     }
 
     private static bool TryGetConstDepths(ISymbol symbol, HashSet<ISymbol> visited, out uint depths)
@@ -191,6 +208,11 @@ internal static class ConstContractResolver
             yield return source;
         }
 
+        if (method.ContainingType is null or { IsExtension: true, })
+        {
+            yield break;
+        }
+
         foreach (var interfaceType in method.ContainingType.AllInterfaces)
         {
             foreach (var member in interfaceType.GetMembers().OfType<IMethodSymbol>())
@@ -205,6 +227,11 @@ internal static class ConstContractResolver
 
     private static IEnumerable<IPropertySymbol> GetImplicitInterfaceImplementations(IPropertySymbol property)
     {
+        if (property.ContainingType is null or { IsExtension: true, })
+        {
+            yield break;
+        }
+
         foreach (var interfaceType in property.ContainingType.AllInterfaces)
         {
             foreach (var member in interfaceType.GetMembers().OfType<IPropertySymbol>())
@@ -224,6 +251,8 @@ internal static class ConstContractResolver
 
     private static Location GetLocation(AttributeData attribute, ISymbol symbol, CancellationToken cancellationToken)
     {
-        return attribute.ApplicationSyntaxReference?.GetSyntax(cancellationToken).GetLocation() ?? symbol.Locations[0];
+        return attribute.ApplicationSyntaxReference?.GetSyntax(cancellationToken).GetLocation()
+            ?? symbol.Locations.FirstOrDefault()
+            ?? Location.None;
     }
 }

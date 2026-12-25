@@ -38,7 +38,7 @@ internal static class LifetimeDefaults
     /// <returns><see langword="true"/> if <paramref name="type"/> requires lifetime tracking as a resource.</returns>
     internal static bool IsResourceType(ITypeSymbol? type, DisposableContract contract)
     {
-        if (type is null || BuiltInContracts.IsExemptDisposableType(type))
+        if (type is null || IsExtensionType(type) || BuiltInContracts.IsExemptDisposableType(type))
         {
             return false;
         }
@@ -53,6 +53,11 @@ internal static class LifetimeDefaults
     /// <returns><see langword="true"/> if <paramref name="type"/> has an instance <c>[Release]</c> method.</returns>
     internal static bool HasInstanceReleaseMethod(ITypeSymbol? type)
     {
+        if (type is null || IsExtensionType(type))
+        {
+            return false;
+        }
+
         foreach (var candidate in EnumerateConcreteTypes(type))
         {
             foreach (var member in candidate.GetMembers().OfType<IMethodSymbol>())
@@ -77,6 +82,12 @@ internal static class LifetimeDefaults
     /// <returns><see langword="true"/> if <paramref name="type"/> carries a type-level <c>[Borrow]</c> attribute.</returns>
     internal static bool TryGetTypeBorrowSpec(ITypeSymbol? type, out LifetimeContractSemantics.BorrowSpec spec)
     {
+        if (type is null || IsExtensionType(type))
+        {
+            spec = default;
+            return false;
+        }
+
         foreach (var candidate in EnumerateConcreteTypes(type))
         {
             foreach (var attr in candidate.GetAttributes())
@@ -152,7 +163,8 @@ internal static class LifetimeDefaults
         // Non-resource return values with explicit [Borrow] input parameters default to borrowing from those inputs.
         if (!method.ReturnsVoid
             && !IsResourceType(method.ReturnType, contract)
-            && LifetimeContractSemantics.GetBorrowedInputParameters(method).Length > 0)
+            && (LifetimeContractSemantics.HasBorrowedExtensionReceiver(method)
+                || LifetimeContractSemantics.GetBorrowedInputParameters(method).Length > 0))
         {
             spec = new(isStatic: false, includeThis: false);
             isExplicitOrTypeAnnotated = true;
@@ -178,14 +190,26 @@ internal static class LifetimeDefaults
         out LifetimeContractSemantics.BorrowSpec spec,
         out bool isExplicitOrTypeAnnotated)
     {
-        return TryGetDefaultMemberBorrowSpec(
+        if (TryGetDefaultMemberBorrowSpec(
             property.Type,
             property.ContainingType,
             property.IsStatic,
             includeRefStructView: true,
             contract,
             out spec,
-            out isExplicitOrTypeAnnotated);
+            out isExplicitOrTypeAnnotated))
+        {
+            return true;
+        }
+
+        if (!LifetimeContractSemantics.HasBorrowedExtensionReceiver(property))
+        {
+            return false;
+        }
+
+        spec = new(isStatic: false, includeThis: false);
+        isExplicitOrTypeAnnotated = true;
+        return true;
     }
 
     /// <summary>
@@ -443,9 +467,36 @@ internal static class LifetimeDefaults
     /// <returns><see langword="true"/> if <paramref name="property"/> is an auto-property.</returns>
     internal static bool IsAutoProperty(IPropertySymbol property)
     {
-        return property.ContainingType?.GetMembers()
+        if (property.ContainingType is null or { IsExtension: true, })
+        {
+            return false;
+        }
+
+        return property.ContainingType.GetMembers()
             .OfType<IFieldSymbol>()
-            .Any(f => f.IsImplicitlyDeclared && SymbolEqualityComparer.Default.Equals(f.AssociatedSymbol, property)) == true;
+            .Any(f => f.IsImplicitlyDeclared && SymbolEqualityComparer.Default.Equals(f.AssociatedSymbol, property));
+    }
+
+    /// <summary>
+    /// Determines whether <paramref name="type"/> represents a C# 14 extension marker type.
+    /// </summary>
+    /// <param name="type">The type to inspect.</param>
+    /// <returns><see langword="true"/> if <paramref name="type"/> is an extension marker type.</returns>
+    internal static bool IsExtensionType(ITypeSymbol? type)
+    {
+        return type is INamedTypeSymbol { IsExtension: true, } || type?.TypeKind == TypeKind.Extension;
+    }
+
+    /// <summary>
+    /// Resolves the effective receiver type for a member's containing type, unwrapping C# 14 extension blocks.
+    /// </summary>
+    /// <param name="containingType">The containing type symbol.</param>
+    /// <returns>The extension receiver type when <paramref name="containingType"/> is an extension block; otherwise <paramref name="containingType"/>.</returns>
+    internal static ITypeSymbol? GetEffectiveReceiverType(ITypeSymbol? containingType)
+    {
+        return containingType is INamedTypeSymbol { IsExtension: true, ExtensionParameter.Type: { } receiverType, }
+            ? receiverType
+            : containingType;
     }
 
     private static bool TryGetDefaultMemberBorrowSpec(
@@ -489,9 +540,10 @@ internal static class LifetimeDefaults
         ITypeSymbol valueType,
         DisposableContract contract)
     {
+        var receiverType = GetEffectiveReceiverType(containingType);
         return !isStatic
-            && containingType is not null
-            && IsResourceType(containingType, contract)
+            && receiverType is not null
+            && IsResourceType(receiverType, contract)
             && valueType.IsRefLikeType
             && !IsResourceType(valueType, contract);
     }
@@ -569,16 +621,36 @@ internal static class LifetimeDefaults
         }
     }
 
-    private static ITypeSymbol? UnwrapNullable(ITypeSymbol? type)
+    /// <summary>
+    /// Unwraps <see cref="Nullable{T}"/> and strips nullable reference annotations when supported by the type symbol.
+    /// </summary>
+    /// <param name="type">The type to unwrap.</param>
+    /// <returns>The unwrapped type, or <see langword="null"/> if <paramref name="type"/> is <see langword="null"/>.</returns>
+    internal static ITypeSymbol? UnwrapNullable(ITypeSymbol? type)
     {
-        if (type is INamedTypeSymbol named
-            && named.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T
-            && named.TypeArguments.Length == 1)
+        if (type is null)
+        {
+            return null;
+        }
+
+        if (type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T, TypeArguments.Length: 1, } named)
         {
             return named.TypeArguments[0];
         }
 
-        return type?.WithNullableAnnotation(NullableAnnotation.None);
+        if (type.NullableAnnotation is NullableAnnotation.None or NullableAnnotation.NotAnnotated
+            || !CanAnnotateNullability(type))
+        {
+            return type;
+        }
+
+        return type.WithNullableAnnotation(NullableAnnotation.None);
+    }
+
+    private static bool CanAnnotateNullability(ITypeSymbol type)
+    {
+        return !IsExtensionType(type)
+            && type.TypeKind is not (TypeKind.Module or TypeKind.Submission or TypeKind.Unknown);
     }
 
     private static bool IsElidableNonResourceHostType(ITypeSymbol type)

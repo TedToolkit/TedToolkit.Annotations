@@ -214,7 +214,10 @@ internal static class BorrowLifetimeBinder
             return borrowObj;
         }
 
-        if (isInstanceMember && (spec.IncludeThis || borrowedParams.Length == 0) && instance is not null)
+        var hasBorrowedExtensionReceiver = LifetimeContractSemantics.HasBorrowedExtensionReceiver(annotatedSymbol)
+            || (method is not null && LifetimeContractSemantics.HasBorrowedExtensionReceiver(method));
+
+        if (isInstanceMember && (spec.IncludeThis || hasBorrowedExtensionReceiver || borrowedParams.Length == 0) && instance is not null)
         {
             BindHostOperation(instance, borrowObj, borrowLocation, state);
         }

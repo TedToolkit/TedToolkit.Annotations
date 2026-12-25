@@ -46,17 +46,36 @@ internal static class LifetimeAnalyzerTestHelper
     /// <param name="usePerFileConfig">Whether to apply mode via per-tree options instead of global options.</param>
     /// <param name="additionalReferences">Additional metadata references.</param>
     /// <returns>The analyzer diagnostics.</returns>
+    internal static Task<ImmutableArray<Diagnostic>> AnalyzeAsync(
+        string source,
+        string? mode,
+        bool usePerFileConfig,
+        params MetadataReference[] additionalReferences)
+    {
+        return AnalyzeAsync(source, mode, usePerFileConfig, allowUnsafe: false, additionalReferences);
+    }
+
+    /// <summary>
+    /// Analyzes source code with optional per-file or global mode configuration and unsafe compilation support.
+    /// </summary>
+    /// <param name="source">The source code.</param>
+    /// <param name="mode">The mode.</param>
+    /// <param name="usePerFileConfig">Whether to apply mode via per-tree options instead of global options.</param>
+    /// <param name="allowUnsafe">Whether to enable unsafe code in compilation options.</param>
+    /// <param name="additionalReferences">Additional metadata references.</param>
+    /// <returns>The analyzer diagnostics.</returns>
     internal static async Task<ImmutableArray<Diagnostic>> AnalyzeAsync(
         string source,
         string? mode,
         bool usePerFileConfig,
+        bool allowUnsafe,
         params MetadataReference[] additionalReferences)
     {
         var compilation = CSharpCompilation.Create(
             assemblyName: "LifetimeTests",
             syntaxTrees: [CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Preview)),],
             references: GetMetadataReferences().AddRange(additionalReferences),
-            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: allowUnsafe));
 
         var compilerDiagnostics = compilation.GetDiagnostics()
             .Where(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error)

@@ -264,6 +264,7 @@ internal sealed partial class LocalLifetimeWalker
         var boundResources = symbol is not null ? State.GetBoundObjects(symbol) : Array.Empty<LifetimeObject>();
         if (symbol is null || boundResources.Count == 0)
         {
+            ReportDirectBorrowedConsumption(argumentValue, argumentValue.Syntax.GetLocation());
             return;
         }
 

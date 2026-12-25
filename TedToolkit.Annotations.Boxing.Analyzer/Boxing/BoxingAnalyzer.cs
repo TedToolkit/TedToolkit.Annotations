@@ -96,6 +96,6 @@ public sealed class BoxingAnalyzer : DiagnosticAnalyzer
         }
 
                && invocation.TargetMethod.Name == "Box"
-               && invocation.TargetMethod.ContainingType.ToDisplayString() == EXPLICIT_TYPE_NAME;
+               && invocation.TargetMethod.ContainingType?.ToDisplayString() == EXPLICIT_TYPE_NAME;
     }
 }

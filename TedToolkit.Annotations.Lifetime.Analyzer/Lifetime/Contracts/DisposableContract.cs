@@ -157,7 +157,9 @@ internal sealed class DisposableContract
     /// <returns>The result.</returns>
     internal IMethodSymbol? GetSynchronousReleaseMethod(INamedTypeSymbol type)
     {
-        return DisposeMethod is null ? null : type.FindImplementationForInterfaceMember(DisposeMethod) as IMethodSymbol;
+        return DisposeMethod is null || !CanImplementInterfaces(type)
+            ? null
+            : type.FindImplementationForInterfaceMember(DisposeMethod) as IMethodSymbol;
     }
 
     /// <summary>
@@ -167,7 +169,9 @@ internal sealed class DisposableContract
     /// <returns>The result.</returns>
     internal IMethodSymbol? GetAsynchronousReleaseMethod(INamedTypeSymbol type)
     {
-        return DisposeAsyncMethod is null ? null : type.FindImplementationForInterfaceMember(DisposeAsyncMethod) as IMethodSymbol;
+        return DisposeAsyncMethod is null || !CanImplementInterfaces(type)
+            ? null
+            : type.FindImplementationForInterfaceMember(DisposeAsyncMethod) as IMethodSymbol;
     }
 
     /// <summary>
@@ -243,7 +247,7 @@ internal sealed class DisposableContract
 
     private static bool Implements(ITypeSymbol type, INamedTypeSymbol? interfaceType)
     {
-        if (interfaceType is null)
+        if (interfaceType is null || LifetimeDefaults.IsExtensionType(type))
         {
             return false;
         }
@@ -263,7 +267,7 @@ internal sealed class DisposableContract
         INamedTypeSymbol? interfaceType,
         IMethodSymbol? interfaceMethod)
     {
-        if (interfaceType is null || interfaceMethod is null || method.Parameters.Length != 0)
+        if (interfaceType is null || interfaceMethod is null || method.IsStatic || method.Parameters.Length != 0)
         {
             return false;
         }
@@ -273,8 +277,22 @@ internal sealed class DisposableContract
             return true;
         }
 
+        if (!CanImplementInterfaces(method.ContainingType))
+        {
+            return false;
+        }
+
         var implementation = method.ContainingType.FindImplementationForInterfaceMember(interfaceMethod) as IMethodSymbol;
         return implementation is not null
             && SymbolEqualityComparer.Default.Equals(method.OriginalDefinition, implementation.OriginalDefinition);
+    }
+
+    private static bool CanImplementInterfaces(INamedTypeSymbol? type)
+    {
+        return type is
+        {
+            IsExtension: false,
+            TypeKind: TypeKind.Class or TypeKind.Struct or TypeKind.Interface,
+        };
     }
 }

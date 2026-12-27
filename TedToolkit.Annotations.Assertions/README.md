@@ -44,4 +44,4 @@ The `use-documentation-annotations` skill ships in `TedToolkit.Annotations.Docum
 
 ## License
 
-Licensed under the [GNU Lesser General Public License v3.0](../COPYING.LESSER).
+Licensed under the [MIT License](../LICENSE).

@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project>
   <PropertyGroup>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -10,5 +10,6 @@
     <PackageTags>annotations;contracts;documentation;maintenance;technical-debt</PackageTags>
     <PackageProjectUrl>https://github.com/TedToolkit/TedToolkit.Annotations</PackageProjectUrl>
     <NoWarn>$(NoWarn);CA1813</NoWarn>
+    <PackageLicenseExpression Condition="'$(PackageLicenseExpression)' == ''">MIT</PackageLicenseExpression>
   </PropertyGroup>
 </Project>

@@ -59,4 +59,4 @@ Targets .NET 6.0 through .NET 11.0, .NET Framework 4.7.2 and 4.8, and .NET Stand
 
 ## License
 
-Licensed under the [GNU Lesser General Public License v3.0](../COPYING.LESSER).
+Licensed under the [MIT License](../LICENSE).

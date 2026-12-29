@@ -6,8 +6,9 @@
   </PropertyGroup>
   <Import Project="CodeAnalysis.props" Sdk="TedToolkit.Build.Sdk" />
   <PropertyGroup>
-    <Title>Documentation annotations</Title>
-    <Description>Source-level annotations for documented behavior and API contracts.</Description>
+    <Title>TedToolkit.Annotations.Documentations</Title>
+    <Description>Source-level annotations for documented behavior, assumptions, and API contracts with bundled Roslyn analyzers and code fixes.</Description>
+    <PackageTags>annotations;documentation;contracts;api-design;roslyn;analyzers</PackageTags>
     <IsAotCompatible Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net8.0'))">true</IsAotCompatible>
   </PropertyGroup>
   <ItemGroup><None Include="..\TedToolkit.Annotations.Documentations.Analyzer\bin\$(Configuration)\netstandard2.0\TedToolkit.Annotations.Documentations.Analyzer.dll" Pack="true" PackagePath="analyzers\dotnet\cs" Visible="false" /><None Include="..\TedToolkit.Annotations.Documentations.CodeFixes\bin\$(Configuration)\netstandard2.0\TedToolkit.Annotations.Documentations.CodeFixes.dll" Pack="true" PackagePath="analyzers\dotnet\cs" Visible="false" /></ItemGroup>

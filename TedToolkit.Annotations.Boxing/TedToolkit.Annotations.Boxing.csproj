@@ -6,8 +6,9 @@
   </PropertyGroup>
   <Import Project="CodeAnalysis.props" Sdk="TedToolkit.Build.Sdk"/>
   <PropertyGroup>
-    <Title>Explicit boxing annotations</Title>
-    <Description>Helpers for making boxing allocations explicit.</Description>
+    <Title>TedToolkit.Annotations.Boxing</Title>
+    <Description>Explicit boxing allocation helpers and attributes with bundled Roslyn analyzers and code fixes.</Description>
+    <PackageTags>annotations;boxing;performance;allocations;roslyn;analyzers</PackageTags>
     <IsAotCompatible Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net8.0'))">true</IsAotCompatible>
   </PropertyGroup>
   <ItemGroup>

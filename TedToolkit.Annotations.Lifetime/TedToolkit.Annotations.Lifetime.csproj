@@ -6,8 +6,9 @@
   </PropertyGroup>
   <Import Project="CodeAnalysis.props" Sdk="TedToolkit.Build.Sdk" />
   <PropertyGroup>
-    <Title>Lifetime annotations</Title>
-    <Description>Rust-inspired affine ownership, borrowing, and release lifetime annotations for .NET resources.</Description>
+    <Title>TedToolkit.Annotations.Lifetime</Title>
+    <Description>Rust-inspired affine ownership, borrowing, and release lifetime annotations for .NET resources with bundled Roslyn analyzers and code fixes.</Description>
+    <PackageTags>annotations;lifetime;ownership;borrowing;disposable;roslyn;analyzers</PackageTags>
     <IsAotCompatible Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net8.0'))">true</IsAotCompatible>
   </PropertyGroup>
   <ItemGroup>

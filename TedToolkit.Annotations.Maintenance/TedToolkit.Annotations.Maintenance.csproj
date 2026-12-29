@@ -6,8 +6,9 @@
   </PropertyGroup>
   <Import Project="CodeAnalysis.props" Sdk="TedToolkit.Build.Sdk" />
   <PropertyGroup>
-    <Title>Maintenance annotations</Title>
-    <Description>Source-level annotations for technical debt and planned maintenance.</Description>
+    <Title>TedToolkit.Annotations.Maintenance</Title>
+    <Description>Source-level annotations for technical debt, workarounds, and planned maintenance with bundled Roslyn analyzers.</Description>
+    <PackageTags>annotations;maintenance;technical-debt;workarounds;roslyn;analyzers</PackageTags>
     <IsAotCompatible Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net8.0'))">true</IsAotCompatible>
   </PropertyGroup>
   <ItemGroup><None Include="..\TedToolkit.Annotations.Maintenance.Analyzer\bin\$(Configuration)\netstandard2.0\TedToolkit.Annotations.Maintenance.Analyzer.dll" Pack="true" PackagePath="analyzers\dotnet\cs" Visible="false" /></ItemGroup>

@@ -6,8 +6,9 @@
   </PropertyGroup>
   <Import Project="CodeAnalysis.props" Sdk="TedToolkit.Build.Sdk" />
   <PropertyGroup>
-    <Title>Const annotations</Title>
-    <Description>Object-graph immutability annotations.</Description>
+    <Title>TedToolkit.Annotations.Const</Title>
+    <Description>Object-graph immutability and non-mutation contract annotations with bundled Roslyn analyzers and code fixes.</Description>
+    <PackageTags>annotations;const;immutability;contracts;roslyn;analyzers</PackageTags>
     <IsAotCompatible Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net8.0'))">true</IsAotCompatible>
   </PropertyGroup>
   <ItemGroup><None Include="..\TedToolkit.Annotations.Const.Analyzer\bin\$(Configuration)\netstandard2.0\TedToolkit.Annotations.Const.Analyzer.dll" Pack="true" PackagePath="analyzers\dotnet\cs" Visible="false" /><None Include="..\TedToolkit.Annotations.Const.CodeFixes\bin\$(Configuration)\netstandard2.0\TedToolkit.Annotations.Const.CodeFixes.dll" Pack="true" PackagePath="analyzers\dotnet\cs" Visible="false" /></ItemGroup>

@@ -1,7 +1,7 @@
 // -----------------------------------------------------------------------
 // <copyright file="ConstContractCompositionTests.cs" company="TedToolkit">
 // Copyright (c) TedToolkit. All rights reserved.
-// Licensed under the LGPL-3.0 license. See COPYING, COPYING.LESSER file in the project root for full license information.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
 // </copyright>
 // -----------------------------------------------------------------------
 
@@ -70,8 +70,11 @@ internal sealed class ConstContractCompositionTests
             }
             """).ConfigureAwait(false);
 
-        await Assert.That(diagnostics.Select(diagnostic => diagnostic.Id))
-            .IsEquivalentTo([ConstMutationAnalyzer.DIAGNOSTIC_ID,]);
+        await Assert.That(diagnostics.Select(diagnostic => diagnostic.Id)).IsEquivalentTo(
+        [
+            ConstMutationAnalyzer.CONFLICTING_CONTRACT_DIAGNOSTIC_ID,
+            ConstMutationAnalyzer.DIAGNOSTIC_ID,
+        ]);
     }
 
     /// <summary>

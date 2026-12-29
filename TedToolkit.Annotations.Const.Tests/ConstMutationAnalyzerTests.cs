@@ -1,7 +1,7 @@
 // -----------------------------------------------------------------------
 // <copyright file="ConstMutationAnalyzerTests.cs" company="TedToolkit">
 // Copyright (c) TedToolkit. All rights reserved.
-// Licensed under the LGPL-3.0 license. See COPYING, COPYING.LESSER file in the project root for full license information.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
 // </copyright>
 // -----------------------------------------------------------------------
 
@@ -23,13 +23,13 @@ namespace TedToolkit.Annotations.Analyzer.Tests;
 internal sealed class ConstMutationAnalyzerTests
 {
     /// <summary>
-    /// 验证未在项目中显式启用时不执行 Const 检查。
+    /// 验证未配置选项时默认以 Balanced 模式运行 Const 检查。
     /// </summary>
     /// <returns>A task that represents the asynchronous test operation.</returns>
     [Test]
-    public async Task Should_not_run_const_analysis_by_default()
+    public async Task Should_run_balanced_const_analysis_by_default()
     {
-        var diagnostics = await AnalyzeAsync("""
+        var diagnostics = await ConstAnalyzerTestHelper.AnalyzeAsync("""
             using TedToolkit.Annotations.Const;
 
             sealed class Sample
@@ -37,7 +37,113 @@ internal sealed class ConstMutationAnalyzerTests
                 [Const]
                 void Mutate([Const] object value) => value = new object();
             }
-            """, enableConstAnalysis: false).ConfigureAwait(false);
+            """).ConfigureAwait(false);
+
+        await Assert.That(diagnostics.Select(diagnostic => diagnostic.Id))
+            .IsEquivalentTo([ConstMutationAnalyzer.DIAGNOSTIC_ID,]);
+    }
+
+    /// <summary>
+    /// 验证可以通过 .editorconfig、MSBuild 属性或旧版开关禁用 Const 分析。
+    /// </summary>
+    /// <param name="optionKey">The configuration key.</param>
+    /// <param name="optionValue">The configuration value.</param>
+    /// <returns>A task that represents the asynchronous test operation.</returns>
+    [Test]
+    [Arguments(ConstAnalysisOptions.EDITORCONFIG_MODE_KEY, "disabled")]
+    [Arguments(ConstAnalysisOptions.MSBUILD_MODE_KEY, "disabled")]
+    [Arguments(ConstAnalysisOptions.ENABLE_CONST_ANALYSIS_PROPERTY_NAME, "false")]
+    public async Task Should_disable_const_analysis_when_configured(string optionKey, string optionValue)
+    {
+        var options = ImmutableDictionary<string, string>.Empty.Add(optionKey, optionValue);
+        var diagnostics = await ConstAnalyzerTestHelper.AnalyzeWithOptionsAsync(
+            """
+            using TedToolkit.Annotations.Const;
+
+            sealed class Sample
+            {
+                [Const]
+                void Mutate([Const] object value) => value = new object();
+            }
+            """,
+            options).ConfigureAwait(false);
+
+        await Assert.That(diagnostics).IsEmpty();
+    }
+
+    /// <summary>
+    /// 验证默认的 Balanced 模式不会对未标注 Const 的普通属性访问器体报错，而 Strict 模式会检查。
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test operation.</returns>
+    [Test]
+    public async Task Should_only_enforce_unannotated_property_bodies_in_strict_mode()
+    {
+        const string source = """
+            sealed class Child { public int Value; }
+
+            sealed class Sample
+            {
+                private int _cached;
+                private readonly Child _child = new();
+
+                public int Cached
+                {
+                    get
+                    {
+                        _cached = 1;
+                        return _cached;
+                    }
+                    set => _child.Value = value;
+                }
+            }
+            """;
+
+        var balancedDiagnostics = await ConstAnalyzerTestHelper.AnalyzeAsync(source, ConstAnalysisMode.Balanced).ConfigureAwait(false);
+        var strictDiagnostics = await ConstAnalyzerTestHelper.AnalyzeAsync(source, ConstAnalysisMode.Strict).ConfigureAwait(false);
+
+        await Assert.That(balancedDiagnostics).IsEmpty();
+        await Assert.That(strictDiagnostics.Select(diagnostic => diagnostic.Id)).IsEquivalentTo(
+        [
+            ConstMutationAnalyzer.DIAGNOSTIC_ID,
+            ConstMutationAnalyzer.DIAGNOSTIC_ID,
+        ]);
+    }
+
+    /// <summary>
+    /// 验证 AnnotatedOnly 模式会抑制不可验证的外部调用信息 TAC305，并支持文件级 .editorconfig 覆盖。
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test operation.</returns>
+    [Test]
+    public async Task Should_suppress_external_info_in_annotated_only_mode()
+    {
+        var externalReference = ConstAnalyzerTestHelper.CompileReference("""
+            namespace ExternalLibrary;
+
+            public sealed class ExternalNode
+            {
+                public void Inspect() { }
+            }
+            """);
+
+        var treeOptions = ImmutableDictionary<string, string>.Empty.Add(
+            ConstAnalysisOptions.EDITORCONFIG_MODE_KEY,
+            "annotated_only");
+        var diagnostics = await ConstAnalyzerTestHelper.AnalyzeWithOptionsAsync(
+            """
+            using ExternalLibrary;
+            using TedToolkit.Annotations.Const;
+
+            sealed class Sample
+            {
+                public void Run([Const] ExternalNode node)
+                {
+                    node.Inspect();
+                }
+            }
+            """,
+            ImmutableDictionary<string, string>.Empty,
+            treeOptions,
+            externalReference).ConfigureAwait(false);
 
         await Assert.That(diagnostics).IsEmpty();
     }
@@ -693,6 +799,7 @@ internal sealed class ConstMutationAnalyzerTests
                 [Const(ConstDepth.DEPTH1_OR_GREATER)]
                 internal static ObjectPartScope CurrentOrError
                 {
+                    [return: Const(ConstDepth.DEPTH1_OR_GREATER)]
                     get
                     {
                         return Current ?? throw new InvalidOperationException(

@@ -1,7 +1,7 @@
 // -----------------------------------------------------------------------
 // <copyright file="ConstDiagnostics.cs" company="TedToolkit">
 // Copyright (c) TedToolkit. All rights reserved.
-// Licensed under the LGPL-3.0 license. See COPYING, COPYING.LESSER file in the project root for full license information.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
 // </copyright>
 // -----------------------------------------------------------------------
 
@@ -36,6 +36,13 @@ internal static class ConstDiagnostics
         DiagnosticSeverity.Error);
 
     /// <summary>
+    /// Offers generation of a const contract inferred from annotated invocations.
+    /// </summary>
+    internal static readonly DiagnosticDescriptor ContractCanBeGenerated = Create(
+        ConstContractInferenceAnalyzer.DIAGNOSTIC_ID,
+        DiagnosticSeverity.Hidden);
+
+    /// <summary>
     /// Reports an incompatible call to a source method.
     /// </summary>
     internal static readonly DiagnosticDescriptor SourceCallRequiresConst = Create(
@@ -48,6 +55,27 @@ internal static class ConstDiagnostics
     internal static readonly DiagnosticDescriptor ExternalCallRequiresConst = Create(
         ConstMutationAnalyzer.EXTERNAL_CALL_DIAGNOSTIC_ID,
         DiagnosticSeverity.Info);
+
+    /// <summary>
+    /// Reports an assignment, return, or mutable view that discards a const contract.
+    /// </summary>
+    internal static readonly DiagnosticDescriptor ConstEscapeNotAllowed = Create(
+        ConstMutationAnalyzer.ESCAPE_DIAGNOSTIC_ID,
+        DiagnosticSeverity.Error);
+
+    /// <summary>
+    /// Reports a const contract that weakens an inherited contract or conflicts with <c>[Mutable]</c>.
+    /// </summary>
+    internal static readonly DiagnosticDescriptor ConflictingConstContract = Create(
+        ConstMutationAnalyzer.CONFLICTING_CONTRACT_DIAGNOSTIC_ID,
+        DiagnosticSeverity.Error);
+
+    /// <summary>
+    /// Warns when <c>ConstDepth.DEPTH0</c> alone is applied to a by-value parameter.
+    /// </summary>
+    internal static readonly DiagnosticDescriptor DepthZeroOnByValueParameter = Create(
+        ConstMutationAnalyzer.BY_VALUE_DEPTH_ZERO_DIAGNOSTIC_ID,
+        DiagnosticSeverity.Warning);
 
     private static DiagnosticDescriptor Create(string id, DiagnosticSeverity severity)
     {

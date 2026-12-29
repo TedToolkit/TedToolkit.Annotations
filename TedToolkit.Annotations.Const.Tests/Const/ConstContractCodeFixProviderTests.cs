@@ -1,7 +1,7 @@
 // -----------------------------------------------------------------------
 // <copyright file="ConstContractCodeFixProviderTests.cs" company="TedToolkit">
 // Copyright (c) TedToolkit. All rights reserved.
-// Licensed under the LGPL-3.0 license. See COPYING, COPYING.LESSER file in the project root for full license information.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
 // </copyright>
 // -----------------------------------------------------------------------
 
@@ -61,11 +61,33 @@ internal sealed class ConstContractCodeFixProviderTests
     }
 
     /// <summary>
-    /// 验证修复会将全部深度掩码简化为无参数的 Const 特性。
+    /// 验证直接对 this 调用保护全部深度的 Const 方法时，推断的契约会简化为无参数的 Const 特性。
     /// </summary>
     /// <returns>A task that represents the asynchronous test operation.</returns>
     [Test]
     public async Task Should_omit_depth_argument_when_inferred_contract_protects_all_depths()
+    {
+        var updatedSource = await ApplyFixAsync("""
+            using TedToolkit.Annotations.Const;
+
+            sealed class Sample
+            {
+                [Const]
+                private void Read() { }
+
+                void Inspect() => Read();
+            }
+            """).ConfigureAwait(false);
+
+        await Assert.That(updatedSource).Contains("[Const]\n    void Inspect");
+    }
+
+    /// <summary>
+    /// 验证通过实例字段调用 Const 方法时，推断的契约会饱和左移一位以允许修改其他直接字段。
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test operation.</returns>
+    [Test]
+    public async Task Should_shift_inferred_contract_for_member_receiver_calls()
     {
         var updatedSource = await ApplyFixAsync("""
             using TedToolkit.Annotations.Const;
@@ -84,7 +106,35 @@ internal sealed class ConstContractCodeFixProviderTests
             }
             """).ConfigureAwait(false);
 
-        await Assert.That(updatedSource).Contains("[Const]\n    void Inspect");
+        await Assert.That(updatedSource).Contains("[Const(ConstDepth.DEPTH1_OR_GREATER)]\n    void Inspect");
+    }
+
+    /// <summary>
+    /// 验证方法体直接修改受保护成员时不会推荐相互矛盾的 Const 契约。
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test operation.</returns>
+    [Test]
+    public async Task Should_not_offer_fix_when_method_directly_mutates_inferred_depth()
+    {
+        var diagnostics = await AnalyzeAsync("""
+            using TedToolkit.Annotations.Const;
+
+            sealed class Sample
+            {
+                private int _count;
+
+                [Const(ConstDepth.DEPTH0)]
+                private void Read() { }
+
+                private void MutateAndRead()
+                {
+                    _count++;
+                    Read();
+                }
+            }
+            """).ConfigureAwait(false);
+
+        await Assert.That(diagnostics.Where(candidate => candidate.Id == ConstContractInferenceAnalyzer.DIAGNOSTIC_ID)).IsEmpty();
     }
 
     /// <summary>
@@ -194,7 +244,7 @@ internal sealed class ConstContractCodeFixProviderTests
         return await compilation!
             .WithAnalyzers(
                 ImmutableArray.Create<DiagnosticAnalyzer>(new ConstContractInferenceAnalyzer()),
-                ConstAnalyzerTestHelper.CreateAnalyzerOptions(enableConstAnalysis: true))
+                ConstAnalyzerTestHelper.CreateAnalyzerOptions(ConstAnalysisMode.Balanced))
             .GetAnalyzerDiagnosticsAsync().ConfigureAwait(false);
     }
 

@@ -43,4 +43,4 @@ Each `*.Tests` project contains the corresponding TUnit test suite.
 
 ## License
 
-Licensed under the [GNU Lesser General Public License v3.0](COPYING.LESSER).
+Licensed under the [MIT License](LICENSE).

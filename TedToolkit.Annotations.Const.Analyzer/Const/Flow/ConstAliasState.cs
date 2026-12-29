@@ -1,7 +1,7 @@
 // -----------------------------------------------------------------------
 // <copyright file="ConstAliasState.cs" company="TedToolkit">
 // Copyright (c) TedToolkit. All rights reserved.
-// Licensed under the LGPL-3.0 license. See COPYING, COPYING.LESSER file in the project root for full license information.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
 // </copyright>
 // -----------------------------------------------------------------------
 
@@ -13,16 +13,22 @@ using Microsoft.CodeAnalysis.FlowAnalysis;
 namespace TedToolkit.Annotations.Analyzer.Const.Flow;
 
 /// <summary>
-/// Stores the possible const roots associated with locals and flow captures at one CFG point.
+/// Stores the possible const roots associated with locals, parameters, members, and flow captures at one CFG point.
 /// </summary>
 internal sealed class ConstAliasState
 {
-    private readonly Dictionary<ILocalSymbol, ImmutableArray<ConstMutationTarget>> _aliases =
+    private readonly Dictionary<ISymbol, ImmutableArray<ConstMutationTarget>> _aliases =
         new(SymbolEqualityComparer.Default);
+
+    private readonly Dictionary<MemberAliasKey, ImmutableArray<ConstMutationTarget>> _memberAliases = [];
 
     private readonly Dictionary<ILocalSymbol, uint> _localDepths = new(SymbolEqualityComparer.Default);
 
     private readonly Dictionary<CaptureId, ImmutableArray<ConstMutationTarget>> _captures = [];
+
+    private readonly Dictionary<CaptureId, ISymbol> _captureVariables = [];
+
+    private readonly Dictionary<CaptureId, ImmutableArray<IOperation>> _captureOperations = [];
 
     /// <summary>
     /// Creates an independent copy of this state.
@@ -32,8 +38,11 @@ internal sealed class ConstAliasState
     {
         var clone = new ConstAliasState();
         CopyTo(_aliases, clone._aliases);
+        CopyTo(_memberAliases, clone._memberAliases);
         CopyTo(_localDepths, clone._localDepths);
         CopyTo(_captures, clone._captures);
+        CopyTo(_captureVariables, clone._captureVariables);
+        CopyTo(_captureOperations, clone._captureOperations);
         return clone;
     }
 
@@ -52,6 +61,13 @@ internal sealed class ConstAliasState
             merged._aliases[pair.Key] = Union(merged.GetAliases(pair.Key), pair.Value);
         }
 
+        foreach (var pair in second._memberAliases)
+        {
+            merged._memberAliases[pair.Key] = Union(
+                merged.GetMemberAliases(pair.Key.Container, pair.Key.MemberName),
+                pair.Value);
+        }
+
         foreach (var pair in second._localDepths)
         {
             merged._localDepths[pair.Key] = merged._localDepths.TryGetValue(pair.Key, out var depths)
@@ -62,6 +78,18 @@ internal sealed class ConstAliasState
         foreach (var pair in second._captures)
         {
             merged._captures[pair.Key] = Union(merged.GetCapture(pair.Key), pair.Value);
+        }
+
+        foreach (var pair in second._captureVariables)
+        {
+            merged._captureVariables[pair.Key] = pair.Value;
+        }
+
+        foreach (var pair in second._captureOperations)
+        {
+            merged._captureOperations[pair.Key] = merged._captureOperations.TryGetValue(pair.Key, out var existingOps)
+                ? existingOps.AddRange(pair.Value.Where(op => !existingOps.Contains(op)))
+                : pair.Value;
         }
 
         return merged;
@@ -75,18 +103,53 @@ internal sealed class ConstAliasState
     internal bool HasSameState(ConstAliasState other)
     {
         return TargetDictionaryEquals(_aliases, other._aliases)
+            && TargetDictionaryEquals(_memberAliases, other._memberAliases)
             && DictionaryEquals(_localDepths, other._localDepths)
-            && TargetDictionaryEquals(_captures, other._captures);
+            && TargetDictionaryEquals(_captures, other._captures)
+            && SymbolDictionaryEquals(_captureVariables, other._captureVariables)
+            && OperationDictionaryEquals(_captureOperations, other._captureOperations);
     }
 
     /// <summary>
-    /// Gets the possible const roots for a local.
+    /// Gets the possible const roots for a local or parameter symbol.
     /// </summary>
-    /// <param name="local">The local symbol.</param>
+    /// <param name="symbol">The local or parameter symbol.</param>
     /// <returns>The possible const mutation roots.</returns>
-    internal ImmutableArray<ConstMutationTarget> GetAliases(ILocalSymbol local)
+    internal ImmutableArray<ConstMutationTarget> GetAliases(ISymbol symbol)
     {
-        return _aliases.TryGetValue(local, out var targets) ? targets : ImmutableArray<ConstMutationTarget>.Empty;
+        return _aliases.TryGetValue(symbol, out var targets) ? targets : ImmutableArray<ConstMutationTarget>.Empty;
+    }
+
+    /// <summary>
+    /// Gets the possible const roots for a tuple or anonymous-object member on <paramref name="container"/>.
+    /// </summary>
+    /// <param name="container">The container local or parameter symbol.</param>
+    /// <param name="memberName">The member name.</param>
+    /// <returns>The possible const mutation roots.</returns>
+    internal ImmutableArray<ConstMutationTarget> GetMemberAliases(ISymbol container, string memberName)
+    {
+        return _memberAliases.TryGetValue(new(container, memberName), out var targets)
+            ? targets
+            : ImmutableArray<ConstMutationTarget>.Empty;
+    }
+
+    /// <summary>
+    /// Gets all member alias targets stored on <paramref name="container"/>.
+    /// </summary>
+    /// <param name="container">The container local or parameter symbol.</param>
+    /// <returns>The union of member alias targets.</returns>
+    internal ImmutableArray<ConstMutationTarget> GetAllMemberAliases(ISymbol container)
+    {
+        var result = ImmutableArray<ConstMutationTarget>.Empty;
+        foreach (var pair in _memberAliases)
+        {
+            if (SymbolEqualityComparer.Default.Equals(pair.Key.Container, container))
+            {
+                result = Union(result, pair.Value);
+            }
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -111,19 +174,67 @@ internal sealed class ConstAliasState
     }
 
     /// <summary>
-    /// Replaces the possible const roots for a local.
+    /// Replaces the possible const roots for a local or parameter symbol.
     /// </summary>
-    /// <param name="local">The local symbol.</param>
+    /// <param name="symbol">The local or parameter symbol.</param>
     /// <param name="targets">The possible const mutation roots.</param>
-    internal void SetAliases(ILocalSymbol local, in ImmutableArray<ConstMutationTarget> targets)
+    internal void SetAliases(ISymbol symbol, in ImmutableArray<ConstMutationTarget> targets)
     {
         if (targets.IsEmpty)
         {
-            _aliases.Remove(local);
+            _aliases.Remove(symbol);
             return;
         }
 
-        _aliases[local] = targets;
+        _aliases[symbol] = targets;
+    }
+
+    /// <summary>
+    /// Unions additional possible const roots into the existing aliases of a local or parameter symbol.
+    /// </summary>
+    /// <param name="symbol">The local or parameter symbol.</param>
+    /// <param name="targets">The additional const mutation roots.</param>
+    internal void MergeAliases(ISymbol symbol, in ImmutableArray<ConstMutationTarget> targets)
+    {
+        if (targets.IsEmpty)
+        {
+            return;
+        }
+
+        _aliases[symbol] = Union(GetAliases(symbol), targets);
+    }
+
+    /// <summary>
+    /// Sets the possible const roots for a tuple or anonymous-object member on <paramref name="container"/>.
+    /// </summary>
+    /// <param name="container">The container local or parameter symbol.</param>
+    /// <param name="memberName">The member name.</param>
+    /// <param name="targets">The possible const mutation roots.</param>
+    internal void SetMemberAliases(ISymbol container, string memberName, in ImmutableArray<ConstMutationTarget> targets)
+    {
+        var key = new MemberAliasKey(container, memberName);
+        if (targets.IsEmpty)
+        {
+            _memberAliases.Remove(key);
+            return;
+        }
+
+        _memberAliases[key] = targets;
+    }
+
+    /// <summary>
+    /// Clears all member aliases stored on <paramref name="container"/>.
+    /// </summary>
+    /// <param name="container">The container local or parameter symbol.</param>
+    internal void ClearMemberAliases(ISymbol container)
+    {
+        var keys = _memberAliases.Keys
+            .Where(key => SymbolEqualityComparer.Default.Equals(key.Container, container))
+            .ToArray();
+        foreach (var key in keys)
+        {
+            _memberAliases.Remove(key);
+        }
     }
 
     /// <summary>
@@ -140,6 +251,54 @@ internal sealed class ConstAliasState
         }
 
         _captures[captureId] = targets;
+    }
+
+    /// <summary>
+    /// Gets the variable symbol associated with a flow capture, if any.
+    /// </summary>
+    /// <param name="captureId">The flow capture identifier.</param>
+    /// <returns>The captured local or parameter symbol, or <see langword="null"/>.</returns>
+    internal ISymbol? GetCaptureVariable(in CaptureId captureId)
+    {
+        return _captureVariables.TryGetValue(captureId, out var symbol) ? symbol : null;
+    }
+
+    /// <summary>
+    /// Associates a flow capture with its underlying local or parameter symbol.
+    /// </summary>
+    /// <param name="captureId">The flow capture identifier.</param>
+    /// <param name="symbol">The captured local or parameter symbol, or <see langword="null"/>.</param>
+    internal void SetCaptureVariable(in CaptureId captureId, ISymbol? symbol)
+    {
+        if (symbol is null)
+        {
+            _captureVariables.Remove(captureId);
+            return;
+        }
+
+        _captureVariables[captureId] = symbol;
+    }
+
+    /// <summary>
+    /// Gets the lvalue operations associated with a flow capture, if any.
+    /// </summary>
+    /// <param name="captureId">The flow capture identifier.</param>
+    /// <returns>The captured lvalue operations.</returns>
+    internal ImmutableArray<IOperation> GetCaptureOperations(in CaptureId captureId)
+    {
+        return _captureOperations.TryGetValue(captureId, out var operations)
+            ? operations
+            : ImmutableArray<IOperation>.Empty;
+    }
+
+    /// <summary>
+    /// Associates a flow capture with its underlying lvalue operation.
+    /// </summary>
+    /// <param name="captureId">The flow capture identifier.</param>
+    /// <param name="operation">The captured lvalue operation.</param>
+    internal void SetCaptureOperation(in CaptureId captureId, IOperation operation)
+    {
+        _captureOperations[captureId] = ImmutableArray.Create(operation);
     }
 
     /// <summary>
@@ -201,12 +360,66 @@ internal sealed class ConstAliasState
             && pair.Value.All(value.Contains));
     }
 
+    private static bool SymbolDictionaryEquals<TKey>(
+        Dictionary<TKey, ISymbol> first,
+        Dictionary<TKey, ISymbol> second)
+        where TKey : notnull
+    {
+        if (first.Count != second.Count)
+        {
+            return false;
+        }
+
+        return first.All(pair =>
+            second.TryGetValue(pair.Key, out var value)
+            && SymbolEqualityComparer.Default.Equals(pair.Value, value));
+    }
+
+    private static bool OperationDictionaryEquals(
+        Dictionary<CaptureId, ImmutableArray<IOperation>> first,
+        Dictionary<CaptureId, ImmutableArray<IOperation>> second)
+    {
+        if (first.Count != second.Count)
+        {
+            return false;
+        }
+
+        return first.All(pair =>
+            second.TryGetValue(pair.Key, out var value)
+            && pair.Value.Length == value.Length
+            && pair.Value.All(value.Contains));
+    }
+
     private static void CopyTo<TKey, TValue>(Dictionary<TKey, TValue> source, Dictionary<TKey, TValue> destination)
         where TKey : notnull
     {
         foreach (var pair in source)
         {
             destination.Add(pair.Key, pair.Value);
+        }
+    }
+
+    private readonly struct MemberAliasKey(ISymbol container, string memberName) : IEquatable<MemberAliasKey>
+    {
+        internal ISymbol Container { get; } = container;
+
+        internal string MemberName { get; } = memberName;
+
+        public bool Equals(MemberAliasKey other)
+        {
+            return StringComparer.Ordinal.Equals(MemberName, other.MemberName)
+                   && SymbolEqualityComparer.Default.Equals(Container, other.Container);
+        }
+
+        public override bool Equals(object? obj)
+        {
+            return obj is MemberAliasKey other && Equals(other);
+        }
+
+        public override int GetHashCode()
+        {
+            return (SymbolEqualityComparer.Default.GetHashCode(Container) * 397)
+                   ^ StringComparer.Ordinal.GetHashCode(MemberName);
         }
     }
 }

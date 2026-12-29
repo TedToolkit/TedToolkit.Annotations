@@ -6,8 +6,9 @@
   </PropertyGroup>
   <Import Project="CodeAnalysis.props" Sdk="TedToolkit.Build.Sdk" />
   <PropertyGroup>
-    <Title>Assertion precondition annotations</Title>
-    <Description>Source-generated precondition annotations backed by TedToolkit.Assertions.</Description>
+    <Title>TedToolkit.Annotations.Assertions</Title>
+    <Description>Source-generated precondition annotations backed by TedToolkit.Assertions, with bundled Roslyn analyzers and code fixes.</Description>
+    <PackageTags>annotations;assertions;preconditions;contracts;source-generator;roslyn</PackageTags>
     <IsAotCompatible Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net8.0'))">true</IsAotCompatible>
   </PropertyGroup>
   <ItemGroup>

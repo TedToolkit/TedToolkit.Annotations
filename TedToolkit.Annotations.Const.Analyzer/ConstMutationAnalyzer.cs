@@ -48,6 +48,21 @@ public sealed class ConstMutationAnalyzer : DiagnosticAnalyzer
     public const string EXTERNAL_CALL_DIAGNOSTIC_ID = "TAC305";
 
     /// <summary>
+    /// The diagnostic identifier for an assignment, return, or mutable view that discards a const contract.
+    /// </summary>
+    public const string ESCAPE_DIAGNOSTIC_ID = "TAC306";
+
+    /// <summary>
+    /// The diagnostic identifier for a const contract that weakens an inherited contract or conflicts with another contract.
+    /// </summary>
+    public const string CONFLICTING_CONTRACT_DIAGNOSTIC_ID = "TAC307";
+
+    /// <summary>
+    /// The diagnostic identifier for applying <c>ConstDepth.DEPTH0</c> alone to a by-value parameter.
+    /// </summary>
+    public const string BY_VALUE_DEPTH_ZERO_DIAGNOSTIC_ID = "TAC308";
+
+    /// <summary>
     /// Describes a write that violates a const contract.
     /// </summary>
     internal static readonly DiagnosticDescriptor MutationNotAllowed = ConstDiagnostics.MutationNotAllowed;
@@ -72,6 +87,21 @@ public sealed class ConstMutationAnalyzer : DiagnosticAnalyzer
     /// </summary>
     internal static readonly DiagnosticDescriptor ExternalCallRequiresConst = ConstDiagnostics.ExternalCallRequiresConst;
 
+    /// <summary>
+    /// Describes an assignment, return, or mutable view that discards a const contract.
+    /// </summary>
+    internal static readonly DiagnosticDescriptor ConstEscapeNotAllowed = ConstDiagnostics.ConstEscapeNotAllowed;
+
+    /// <summary>
+    /// Describes a conflicting or weakened const contract.
+    /// </summary>
+    internal static readonly DiagnosticDescriptor ConflictingConstContract = ConstDiagnostics.ConflictingConstContract;
+
+    /// <summary>
+    /// Describes <c>ConstDepth.DEPTH0</c> applied alone to a by-value parameter.
+    /// </summary>
+    internal static readonly DiagnosticDescriptor DepthZeroOnByValueParameter = ConstDiagnostics.DepthZeroOnByValueParameter;
+
     /// <inheritdoc />
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics
     {
@@ -82,7 +112,10 @@ public sealed class ConstMutationAnalyzer : DiagnosticAnalyzer
                 OutParameterNotAllowed,
                 InvalidLocal,
                 SourceCallRequiresConst,
-                ExternalCallRequiresConst);
+                ExternalCallRequiresConst,
+                ConstEscapeNotAllowed,
+                ConflictingConstContract,
+                DepthZeroOnByValueParameter);
         }
     }
 
@@ -102,14 +135,50 @@ public sealed class ConstMutationAnalyzer : DiagnosticAnalyzer
 
     private static void RegisterConstAnalysis(CompilationStartAnalysisContext context)
     {
-        if (!ConstAnalysisOptions.IsEnabled(context.Options.AnalyzerConfigOptionsProvider))
+        if (context.Compilation.GetTypeByMetadataName("TedToolkit.Annotations.Const.ConstAttribute") is null
+            && context.Compilation.GetTypeByMetadataName("TedToolkit.Annotations.Const.AsConst") is null
+            && context.Compilation.GetTypeByMetadataName("TedToolkit.Annotations.Const.MutableAttribute") is null)
         {
             return;
         }
 
+        RegisterSymbolAnalysis(context, SymbolKind.Parameter, ConstContractResolver.AnalyzeParameter);
+        RegisterSymbolAnalysis(context, SymbolKind.Method, ConstContractResolver.AnalyzeMethod);
+        RegisterSymbolAnalysis(context, SymbolKind.Property, ConstContractResolver.AnalyzeProperty);
+        RegisterSymbolAnalysis(context, SymbolKind.Field, ConstContractResolver.AnalyzeField);
+
+        context.RegisterOperationBlockAction(blockContext =>
+        {
+            var tree = blockContext.OperationBlocks.FirstOrDefault()?.Syntax.SyntaxTree;
+            var mode = ConstAnalysisOptions.GetMode(blockContext.Options.AnalyzerConfigOptionsProvider, tree);
+            if (mode == ConstAnalysisMode.Disabled)
+            {
+                return;
+            }
+
+            ConstDataFlowAnalysis.Analyze(in blockContext, mode);
+        });
+    }
+
+    private delegate void SymbolAnalyzerAction(in SymbolAnalysisContext context);
+
+    private static void RegisterSymbolAnalysis(
+        CompilationStartAnalysisContext context,
+        SymbolKind symbolKind,
+        SymbolAnalyzerAction action)
+    {
         context.RegisterSymbolAction(
-            symbolContext => ConstContractResolver.AnalyzeParameter(in symbolContext),
-            SymbolKind.Parameter);
-        context.RegisterOperationBlockAction(blockContext => ConstDataFlowAnalysis.Analyze(in blockContext));
+            symbolContext =>
+            {
+                var tree = symbolContext.Symbol.Locations.FirstOrDefault()?.SourceTree;
+                if (ConstAnalysisOptions.GetMode(symbolContext.Options.AnalyzerConfigOptionsProvider, tree)
+                    == ConstAnalysisMode.Disabled)
+                {
+                    return;
+                }
+
+                action(in symbolContext);
+            },
+            symbolKind);
     }
 }

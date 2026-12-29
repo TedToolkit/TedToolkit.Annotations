@@ -15,6 +15,7 @@
   <Target Name="BuildDomainAnalyzer" BeforeTargets="GenerateNuspec" Condition="'$(NoBuild)' != 'true'"><MSBuild Projects="..\TedToolkit.Annotations.Const.CodeFixes\TedToolkit.Annotations.Const.CodeFixes.csproj" Targets="Build" Properties="Configuration=$(Configuration)" /></Target>
 
   <ItemGroup>
+    <None Include="buildTransitive/TedToolkit.Annotations.Const.props" Pack="true" PackagePath="build/;buildTransitive/" />
     <None Include="../.agents/skills/use-const-annotations/**/*"
           Pack="true" PackagePath="skills/use-const-annotations/" />
   </ItemGroup>

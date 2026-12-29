@@ -22,11 +22,19 @@ internal readonly struct ConstMutationTarget : IEquatable<ConstMutationTarget>
     /// <param name="requiresReferenceBoundary">
     /// Whether a value-type copy must cross a reference member before it can mutate the source graph.
     /// </param>
-    internal ConstMutationTarget(ISymbol symbol, int depth, bool requiresReferenceBoundary = false)
+    /// <param name="isReturnValue">
+    /// Whether the target represents the <c>[return: Const]</c> contract of <paramref name="symbol"/>.
+    /// </param>
+    internal ConstMutationTarget(
+        ISymbol symbol,
+        int depth,
+        bool requiresReferenceBoundary = false,
+        bool isReturnValue = false)
     {
         Symbol = symbol;
-        Depth = depth;
+        Depth = ConstDepthMask.ClampDepth(depth);
         RequiresReferenceBoundary = requiresReferenceBoundary;
+        IsReturnValue = isReturnValue;
     }
 
     /// <summary>
@@ -44,11 +52,17 @@ internal readonly struct ConstMutationTarget : IEquatable<ConstMutationTarget>
     /// </summary>
     internal bool RequiresReferenceBoundary { get; }
 
+    /// <summary>
+    /// Gets a value indicating whether this target represents a <c>[return: Const]</c> contract.
+    /// </summary>
+    internal bool IsReturnValue { get; }
+
     /// <inheritdoc />
     public bool Equals(ConstMutationTarget other)
     {
         return Depth == other.Depth
                && RequiresReferenceBoundary == other.RequiresReferenceBoundary
+               && IsReturnValue == other.IsReturnValue
                && SymbolEqualityComparer.Default.Equals(Symbol, other.Symbol);
     }
 
@@ -62,6 +76,7 @@ internal readonly struct ConstMutationTarget : IEquatable<ConstMutationTarget>
     public override int GetHashCode()
     {
         var hashCode = (SymbolEqualityComparer.Default.GetHashCode(Symbol) * 397) ^ Depth;
-        return (hashCode * 397) ^ RequiresReferenceBoundary.GetHashCode();
+        hashCode = (hashCode * 397) ^ RequiresReferenceBoundary.GetHashCode();
+        return (hashCode * 397) ^ IsReturnValue.GetHashCode();
     }
 }

@@ -8,7 +8,10 @@ Rule ID | Category | Severity | Notes
 --------|----------|----------|-------
 TAC300 | Const | Error | Const contract is violated
 TAC301 | Const | Error | Const cannot annotate an out parameter
-TAC302 | Const | Error | Const.Local usage is invalid
+TAC302 | Const | Error | AsConst.Local usage is invalid
 TAC303 | Const | Hidden | ConstContractInferenceAnalyzer
 TAC304 | Const | Error | Source method requires a compatible Const contract
 TAC305 | Const | Info | External method has no compatible Const contract
+TAC306 | Const | Error | Const contract cannot be discarded
+TAC307 | Const | Error | Const contract conflicts with inherited or sibling contract
+TAC308 | Const | Warning | ConstDepth.DEPTH0 on by-value parameter only prevents local reassignment

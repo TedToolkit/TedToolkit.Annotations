@@ -8,7 +8,6 @@
 using System.Collections.Immutable;
 
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FlowAnalysis;
 using Microsoft.CodeAnalysis.Operations;
 
@@ -20,23 +19,43 @@ namespace TedToolkit.Annotations.Analyzer.Const.Flow;
 /// Applies const mutation checks while advancing the alias state through one CFG block.
 /// </summary>
 /// <param name="owningSymbol">The method or accessor whose body is being analyzed.</param>
+/// <param name="mode">The configured const analysis mode.</param>
 /// <param name="state">The input alias state for the CFG block.</param>
 /// <param name="reportDiagnostic">The optional diagnostic callback.</param>
-internal sealed class ConstOperationWalker(
+/// <param name="anonymousFunctions">Optional collector for nested anonymous functions encountered in the block.</param>
+/// <param name="returningSymbol">The symbol whose return contract applies (e.g., an enclosing lambda or local function).</param>
+/// <param name="anonymousFunctionBindings">Optional map of inferred element bindings for delegate anonymous functions.</param>
+internal sealed partial class ConstOperationWalker(
     ISymbol owningSymbol,
+    ConstAnalysisMode mode,
     ConstAliasState state,
-    Action<Diagnostic>? reportDiagnostic) : OperationWalker
+    Action<Diagnostic>? reportDiagnostic,
+    List<IFlowAnonymousFunctionOperation>? anonymousFunctions = null,
+    ISymbol? returningSymbol = null,
+    Dictionary<
+        IFlowAnonymousFunctionOperation,
+        List<(IParameterSymbol Parameter, ImmutableArray<ConstMutationTarget> Targets)>>? anonymousFunctionBindings = null)
+    : OperationWalker
 {
+    private readonly ISymbol _returningSymbol = returningSymbol ?? owningSymbol;
+
     /// <summary>
     /// Gets the alias state after the operations visited so far.
     /// </summary>
     internal ConstAliasState State { get; } = state;
 
     /// <inheritdoc />
+    public override void VisitFlowAnonymousFunction(IFlowAnonymousFunctionOperation operation)
+    {
+        anonymousFunctions?.Add(operation);
+    }
+
+    /// <inheritdoc />
     public override void VisitVariableDeclarator(IVariableDeclaratorOperation operation)
     {
         base.VisitVariableDeclarator(operation);
         State.SetAliases(operation.Symbol, ImmutableArray<ConstMutationTarget>.Empty);
+        State.ClearMemberAliases(operation.Symbol);
 
         if (operation.Initializer?.Value is not { } initializer)
         {
@@ -48,13 +67,16 @@ internal sealed class ConstOperationWalker(
             if (TryGetConstLocalDepths(invocation, out var depths))
             {
                 State.SetLocalDepths(operation.Symbol, depths);
-                State.SetAliases(operation.Symbol, ResolveAssignmentTargets(operation.Symbol, GetValueArgument(invocation)));
+                var valueArg = GetValueArgument(invocation);
+                State.SetAliases(operation.Symbol, ResolveAssignmentTargets(operation.Symbol, valueArg));
+                UpdateContainerMemberAliases(operation.Symbol, valueArg);
             }
 
             return;
         }
 
         State.SetAliases(operation.Symbol, ResolveAssignmentTargets(operation.Symbol, initializer));
+        UpdateContainerMemberAliases(operation.Symbol, initializer);
     }
 
     /// <inheritdoc />
@@ -62,6 +84,8 @@ internal sealed class ConstOperationWalker(
     {
         base.VisitFlowCapture(operation);
         State.SetCapture(operation.Id, ResolveTargets(operation.Value));
+        State.SetCaptureVariable(operation.Id, TryGetDirectVariable(operation.Value));
+        State.SetCaptureOperation(operation.Id, operation.Value);
     }
 
     /// <inheritdoc />
@@ -80,7 +104,9 @@ internal sealed class ConstOperationWalker(
         AnalyzePropertyAccessorContract(operation.Target, isSetter: true);
         AnalyzeMutationTarget(operation.Target);
         Visit(operation.Value);
-        UpdateLocalAlias(operation);
+        AnalyzeStorageEscape(operation.Target, operation.Value);
+        AnalyzeFixedPointerEscape(operation.Target, operation.Value);
+        UpdateVariableAlias(operation.Target, operation.Value);
     }
 
     /// <inheritdoc />
@@ -99,6 +125,8 @@ internal sealed class ConstOperationWalker(
         AnalyzePropertyAccessorContract(operation.Target, isSetter: false);
         AnalyzePropertyAccessorContract(operation.Target, isSetter: true);
         AnalyzeMutationTarget(operation.Target);
+        AnalyzeStorageEscape(operation.Target, operation.Value);
+        MergeVariableAlias(operation.Target, operation.Value);
     }
 
     /// <inheritdoc />
@@ -106,6 +134,7 @@ internal sealed class ConstOperationWalker(
     {
         base.VisitDeconstructionAssignment(operation);
         AnalyzeMutationTarget(operation.Target);
+        AnalyzeDeconstructionEscape(operation.Target, operation.Value);
         UpdateDeconstructionAliases(operation.Target, operation.Value);
     }
 
@@ -158,110 +187,33 @@ internal sealed class ConstOperationWalker(
     }
 
     /// <inheritdoc />
-    public override void VisitInvocation(IInvocationOperation operation)
+    public override void VisitIsPattern(IIsPatternOperation operation)
     {
-        base.VisitInvocation(operation);
-        if (ConstContractResolver.IsConstLocal(operation.TargetMethod))
-        {
-            if (IsValidConstLocalInitializer(operation) && TryGetConstLocalDepths(operation, out _))
-            {
-                return;
-            }
-
-            reportDiagnostic?.Invoke(Diagnostic.Create(
-                ConstMutationAnalyzer.InvalidLocal,
-                operation.Syntax.GetLocation()));
-            return;
-        }
-
-        if (operation.IsImplicit)
-        {
-            return;
-        }
-
-        AnalyzeUnsafeReadOnlyReferences(operation);
-        AnalyzeInvocationContracts(operation);
+        base.VisitIsPattern(operation);
+        BindPatternAliases(operation.Pattern, operation.Value);
     }
 
     /// <inheritdoc />
-    public override void VisitForEachLoop(IForEachLoopOperation operation)
+    public override void VisitSwitchExpressionArm(ISwitchExpressionArmOperation operation)
     {
-        Visit(operation.Collection);
-        var elementTargets = AddDepth(ResolveTargets(operation.Collection), 1);
-        SetForEachAliases(operation.LoopControlVariable, elementTargets);
-        Visit(operation.Body);
-        foreach (var nextVariable in operation.NextVariables)
+        if (operation.Parent is ISwitchExpressionOperation switchExpression)
         {
-            Visit(nextVariable);
-        }
-    }
-
-    private void AnalyzeMutationTarget(IOperation target)
-    {
-        if (target is ITupleOperation tuple)
-        {
-            foreach (var element in tuple.Elements)
-            {
-                AnalyzeMutationTarget(element);
-            }
-
-            return;
+            BindPatternAliases(operation.Pattern, switchExpression.Value);
         }
 
-        var mutationTargets = target is ILocalReferenceOperation { Local.RefKind: RefKind.None, } localReference
-            ? ImmutableArray.Create(new ConstMutationTarget(localReference.Local, 0))
-            : ResolveTargets(target);
-        foreach (var mutationTarget in mutationTargets)
-        {
-            if (mutationTarget.RequiresReferenceBoundary
-                || mutationTarget.Depth >= 32
-                || !TryGetProtectedDepths(mutationTarget.Symbol, out var protectedDepths)
-                || (protectedDepths & (1U << mutationTarget.Depth)) == 0)
-            {
-                continue;
-            }
-
-            reportDiagnostic?.Invoke(Diagnostic.Create(
-                ConstMutationAnalyzer.MutationNotAllowed,
-                target.Syntax.GetLocation(),
-                mutationTarget.Depth,
-                mutationTarget.Symbol.Name));
-        }
+        base.VisitSwitchExpressionArm(operation);
     }
 
-    private bool IsProtectedMutationTarget(IOperation target)
+    /// <inheritdoc />
+    public override void VisitObjectCreation(IObjectCreationOperation operation)
     {
-        var mutationTargets = target is ILocalReferenceOperation { Local.RefKind: RefKind.None, } localReference
-            ? ImmutableArray.Create(new ConstMutationTarget(localReference.Local, 0))
-            : ResolveTargets(target);
-        return mutationTargets.Any(mutationTarget =>
-            !mutationTarget.RequiresReferenceBoundary
-            && mutationTarget.Depth < 32
-            && TryGetProtectedDepths(mutationTarget.Symbol, out var protectedDepths)
-            && (protectedDepths & (1U << mutationTarget.Depth)) != 0);
-    }
-
-    private void AnalyzeInvocationContracts(IInvocationOperation invocation)
-    {
-        if (invocation.TargetMethod.MethodKind == MethodKind.DelegateInvoke)
+        base.VisitObjectCreation(operation);
+        if (operation.IsImplicit || operation.Constructor is null)
         {
             return;
         }
 
-        if (invocation.Instance is { } instance)
-        {
-            AnalyzeCallContract(
-                invocation.TargetMethod,
-                instance,
-                invocation.Syntax.GetLocation(),
-                isReceiver: true);
-        }
-        else if (invocation.TargetMethod.IsStatic && IsStaticMemberOfOwningType(invocation.TargetMethod))
-        {
-            AnalyzeStaticStateCallContract(invocation.TargetMethod, invocation.Syntax.GetLocation());
-        }
-
-        foreach (var argument in invocation.Arguments)
+        foreach (var argument in operation.Arguments)
         {
             if (argument.Parameter is not { } parameter
                 || parameter.RefKind is RefKind.Ref or RefKind.Out)
@@ -274,566 +226,166 @@ internal sealed class ConstOperationWalker(
                 argument.Value,
                 argument.Syntax.GetLocation(),
                 isReceiver: false,
-                invocation.TargetMethod);
+                operation.Constructor);
         }
     }
 
-    private void AnalyzeUnsafeReadOnlyReferences(IInvocationOperation invocation)
+    /// <inheritdoc />
+    public override void VisitConversion(IConversionOperation operation)
     {
-        var isUnsafeApi = invocation.TargetMethod.ContainingType?.ToDisplayString()
-            == "System.Runtime.CompilerServices.Unsafe";
-        if (!isUnsafeApi && !invocation.TargetMethod.IsExtern)
+        base.VisitConversion(operation);
+        AnalyzeMutableViewConversionEscape(operation);
+    }
+
+    /// <inheritdoc />
+    public override void VisitArrayCreation(IArrayCreationOperation operation)
+    {
+        base.VisitArrayCreation(operation);
+        if (operation.Initializer is not { } initializer)
         {
             return;
         }
 
-        foreach (var argument in invocation.Arguments.Where(argument => argument.Parameter?.RefKind == RefKind.In))
+        AnalyzeCollectionElementEscape(
+            operation.Type,
+            initializer.ElementValues,
+            "array",
+            GetParamsElementOverrideDepths(operation));
+    }
+
+    /// <inheritdoc />
+    public override void VisitCollectionExpression(ICollectionExpressionOperation operation)
+    {
+        base.VisitCollectionExpression(operation);
+        if (ConstBuiltInContracts.IsReadOnlySpanOrMemoryType(operation.Type))
         {
-            AnalyzeMutationTarget(argument.Value);
+            return;
+        }
+
+        AnalyzeCollectionElementEscape(
+            operation.Type,
+            operation.Elements,
+            operation.Type?.Name ?? "collection",
+            GetParamsElementOverrideDepths(operation));
+    }
+
+    /// <inheritdoc />
+    public override void VisitFieldInitializer(IFieldInitializerOperation operation)
+    {
+        base.VisitFieldInitializer(operation);
+        foreach (var field in operation.InitializedFields)
+        {
+            AnalyzeFieldOrPropertyInitializerEscape(field, operation.Value);
         }
     }
 
-    private void AnalyzeCallContract(
-        ISymbol calledContract,
-        IOperation value,
-        Location location,
-        bool isReceiver,
-        IMethodSymbol? calledMethod = null)
+    /// <inheritdoc />
+    public override void VisitPropertyInitializer(IPropertyInitializerOperation operation)
     {
-        calledMethod ??= (IMethodSymbol)calledContract;
-        var availableDepths = GetAvailableDepths(calledContract);
-
-        foreach (var target in ResolveTargets(value))
+        base.VisitPropertyInitializer(operation);
+        foreach (var property in operation.InitializedProperties)
         {
-            if (target.Depth >= 32 || !TryGetProtectedDepths(target.Symbol, out var protectedDepths))
+            AnalyzeFieldOrPropertyInitializerEscape(property, operation.Value);
+        }
+    }
+
+    /// <inheritdoc />
+    public override void VisitImplicitIndexerReference(IImplicitIndexerReferenceOperation operation)
+    {
+        base.VisitImplicitIndexerReference(operation);
+        if (!ConstBuiltInContracts.IsMutableSpanOrMemoryType(operation.Type)
+            || IsConvertedToReadOnlyView(operation))
+        {
+            return;
+        }
+
+        AnalyzeMutableSubViewEscape(operation.Instance, operation.Syntax.GetLocation(), operation.Syntax.ToString());
+    }
+
+    /// <inheritdoc />
+    public override void VisitArrayElementReference(IArrayElementReferenceOperation operation)
+    {
+        base.VisitArrayElementReference(operation);
+        if (!operation.Indices.Any(idx => idx.Type?.ToDisplayString() == "System.Range")
+            || IsConvertedToReadOnlyView(operation)
+            || operation.Type is not IArrayTypeSymbol rangeArr
+            || ConstBuiltInContracts.IsDeeplyImmutableType(rangeArr.ElementType))
+        {
+            return;
+        }
+
+        ReportTargetsEscapeIfDiscarded(
+            ResolveTargets(operation.ArrayReference),
+            operation.Syntax.GetLocation(),
+            operation.Type,
+            availableTargetDepths: 3U,
+            operation.Syntax.ToString());
+    }
+
+    /// <inheritdoc />
+    public override void VisitReturn(IReturnOperation operation)
+    {
+        base.VisitReturn(operation);
+        if (operation.ReturnedValue is not { } returnedValue)
+        {
+            return;
+        }
+
+        AnalyzeReturnValue(returnedValue, isYieldReturn: operation.Kind == OperationKind.YieldReturn);
+    }
+
+    /// <inheritdoc />
+    public override void VisitDynamicInvocation(IDynamicInvocationOperation operation)
+    {
+        base.VisitDynamicInvocation(operation);
+        if (operation.Operation is not IDynamicMemberReferenceOperation { Instance: { } dynInstance, })
+        {
+            return;
+        }
+
+        AnalyzeDynamicInvocationReceiver(dynInstance, operation.Syntax.GetLocation(), operation.Operation.Syntax.ToString());
+    }
+
+    /// <inheritdoc />
+    public override void VisitInvocation(IInvocationOperation operation)
+    {
+        base.VisitInvocation(operation);
+        if (!ConstContractResolver.IsConstLocal(operation.TargetMethod))
+        {
+            if (operation.IsImplicit)
             {
-                continue;
+                AnalyzeCollectionInitializerAddEscape(operation);
+                AnalyzeImplicitSliceOrSubArrayEscape(operation);
+                return;
             }
 
-            var requiredDepths = GetRequiredCallDepths(
-                protectedDepths,
-                target,
-                isReceiver,
-                UnwrapConversion(value) is IInstanceReferenceOperation);
-            if (requiredDepths == 0 || (availableDepths & requiredDepths) == requiredDepths)
-            {
-                continue;
-            }
-
-            var descriptor = calledMethod.Locations.Any(candidate => candidate.IsInSource)
-                ? ConstMutationAnalyzer.SourceCallRequiresConst
-                : ConstMutationAnalyzer.ExternalCallRequiresConst;
-            reportDiagnostic?.Invoke(Diagnostic.Create(
-                descriptor,
-                location,
-                calledMethod.Name,
-                target.Symbol.Name));
+            AnalyzeUnsafeReadOnlyReferences(operation);
+            AnalyzeInvocationContracts(operation);
+            PropagateReadOnlyLookupOutAliases(operation);
+            PropagateElementCallbackContracts(operation);
+            return;
         }
-    }
 
-    private void AnalyzePropertyAccessorContract(IOperation operation, bool isSetter)
-    {
-        if (UnwrapConversion(operation) is not IPropertyReferenceOperation propertyReference
-            || (isSetter ? propertyReference.Property.SetMethod : propertyReference.Property.GetMethod) is not { } accessor)
+        if (IsValidConstLocalInitializer(operation) && TryGetConstLocalDepths(operation, out _))
         {
             return;
         }
 
-        if (isSetter && IsProtectedMutationTarget(propertyReference))
-        {
-            return;
-        }
-
-        var location = propertyReference.Syntax.GetLocation();
-        if (propertyReference.Instance is { } instance)
-        {
-            AnalyzeCallContract(accessor, instance, location, isReceiver: true);
-        }
-        else if (propertyReference.Property.IsStatic && IsStaticMemberOfOwningType(propertyReference.Property))
-        {
-            AnalyzeStaticStateCallContract(accessor, location);
-        }
-    }
-
-    private void AnalyzeStaticStateCallContract(IMethodSymbol calledMethod, Location location)
-    {
-        if (!TryGetProtectedDepths(owningSymbol, out var requiredDepths)
-            || requiredDepths == 0
-            || (GetAvailableDepths(calledMethod) & requiredDepths) == requiredDepths)
-        {
-            return;
-        }
-
-        var descriptor = calledMethod.Locations.Any(candidate => candidate.IsInSource)
-            ? ConstMutationAnalyzer.SourceCallRequiresConst
-            : ConstMutationAnalyzer.ExternalCallRequiresConst;
         reportDiagnostic?.Invoke(Diagnostic.Create(
-            descriptor,
-            location,
-            calledMethod.Name,
-            owningSymbol.Name));
+            ConstMutationAnalyzer.InvalidLocal,
+            operation.Syntax.GetLocation()));
     }
 
-    private static uint GetAvailableDepths(ISymbol calledContract)
+    /// <inheritdoc />
+    public override void VisitForEachLoop(IForEachLoopOperation operation)
     {
-        uint depths = 0;
-        if (TryGetAccessorDepths(calledContract, out var accessorDepths))
+        Visit(operation.Collection);
+        var elementTargets = AddDepth(ResolveTargets(operation.Collection), 1);
+        SetForEachAliases(operation.LoopControlVariable, elementTargets);
+        Visit(operation.Body);
+        foreach (var nextVariable in operation.NextVariables)
         {
-            depths = accessorDepths;
-        }
-        else if (ConstContractResolver.TryGetConstDepths(calledContract, out var resolvedDepths))
-        {
-            depths = resolvedDepths;
-        }
-
-        if (ConstContractResolver.GetExtensionReceiverParameter(calledContract) is { } extReceiver
-            && ConstContractResolver.TryGetConstDepths(extReceiver, out var extReceiverDepths))
-        {
-            depths |= extReceiverDepths >> 1;
-        }
-
-        return depths;
-    }
-
-    private static uint GetRequiredCallDepths(
-        uint protectedDepths,
-        in ConstMutationTarget target,
-        bool isReceiver,
-        bool isOwningStateRoot)
-    {
-        var shift = target.Depth + (isReceiver && !isOwningStateRoot ? 1 : 0);
-        if (shift >= 32)
-        {
-            return 0;
-        }
-
-        var requiredDepths = protectedDepths >> shift;
-        if (!isReceiver)
-        {
-            requiredDepths &= ~1U;
-        }
-
-        if (target.RequiresReferenceBoundary)
-        {
-            requiredDepths &= isReceiver ? ~1U : ~3U;
-        }
-
-        return requiredDepths;
-    }
-
-    private void UpdateLocalAlias(ISimpleAssignmentOperation operation)
-    {
-        if (operation.Target is not ILocalReferenceOperation localReference)
-        {
-            return;
-        }
-
-        if (operation.Value is IInvocationOperation invocation
-            && ConstContractResolver.IsConstLocal(invocation.TargetMethod))
-        {
-            if (TryGetConstLocalDepths(invocation, out var depths))
-            {
-                State.SetLocalDepths(localReference.Local, depths);
-                State.SetAliases(
-                    localReference.Local,
-                    ResolveAssignmentTargets(localReference.Local, GetValueArgument(invocation)));
-            }
-
-            return;
-        }
-
-        if (localReference.Local.RefKind != RefKind.None)
-        {
-            return;
-        }
-
-        State.SetAliases(localReference.Local, ResolveAssignmentTargets(localReference.Local, operation.Value));
-    }
-
-    private void UpdateDeconstructionAliases(IOperation target, IOperation value)
-    {
-        target = UnwrapConversion(target);
-        value = UnwrapConversion(value);
-
-        if (target is IDeclarationExpressionOperation declaration)
-        {
-            var declaredValue = declaration.ChildOperations.SingleOrDefault();
-            if (declaredValue is not null)
-            {
-                UpdateDeconstructionAliases(declaredValue, value);
-            }
-
-            return;
-        }
-
-        if (target is ITupleOperation targetTuple && value is ITupleOperation valueTuple)
-        {
-            for (var index = 0; index < Math.Min(targetTuple.Elements.Length, valueTuple.Elements.Length); index++)
-            {
-                UpdateDeconstructionAliases(targetTuple.Elements[index], valueTuple.Elements[index]);
-            }
-
-            return;
-        }
-
-        if (target is not ILocalReferenceOperation localReference || localReference.Local.RefKind != RefKind.None)
-        {
-            return;
-        }
-
-        State.SetAliases(localReference.Local, ResolveAssignmentTargets(localReference.Local, value));
-    }
-
-    private ImmutableArray<ConstMutationTarget> ResolveTargets(IOperation? operation, int depth = 0)
-    {
-        return ResolveTargets(
-            operation,
-            depth,
-            crossedReferenceBoundary: false,
-            new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default));
-    }
-
-    private ImmutableArray<ConstMutationTarget> ResolveTargets(
-        IOperation? operation,
-        int depth,
-        bool crossedReferenceBoundary,
-        HashSet<ILocalSymbol> visitedLocals)
-    {
-        switch (operation)
-        {
-            case null:
-                return ImmutableArray<ConstMutationTarget>.Empty;
-
-            case IConversionOperation conversion:
-                return ResolveTargets(conversion.Operand, depth, crossedReferenceBoundary, visitedLocals);
-
-            case IParenthesizedOperation parenthesized:
-                return ResolveTargets(parenthesized.Operand, depth, crossedReferenceBoundary, visitedLocals);
-
-            case IArrayElementReferenceOperation arrayElement:
-                return ResolveTargets(
-                    arrayElement.ArrayReference,
-                    depth + 1,
-                    crossedReferenceBoundary || arrayElement.ArrayReference.Type?.IsReferenceType == true,
-                    visitedLocals);
-
-            case IPropertyReferenceOperation { Property.IsStatic: true, } propertyReference
-                when IsStaticMemberOfOwningType(propertyReference.Property):
-                return ImmutableArray.Create(new ConstMutationTarget(owningSymbol, depth));
-
-            case IFieldReferenceOperation { Field.IsStatic: true, } fieldReference
-                when IsStaticMemberOfOwningType(fieldReference.Field):
-                return ImmutableArray.Create(new ConstMutationTarget(owningSymbol, depth));
-
-            case IEventReferenceOperation { Event.IsStatic: true, } eventReference
-                when IsStaticMemberOfOwningType(eventReference.Event):
-                return ImmutableArray.Create(new ConstMutationTarget(owningSymbol, depth));
-
-            case IPropertyReferenceOperation propertyReference when propertyReference.Instance is not null:
-                return ResolveTargets(
-                    propertyReference.Instance,
-                    depth + 1,
-                    crossedReferenceBoundary || propertyReference.Instance.Type?.IsReferenceType == true,
-                    visitedLocals);
-
-            case IFieldReferenceOperation fieldReference when fieldReference.Instance is not null:
-                return ResolveTargets(
-                    fieldReference.Instance,
-                    depth + 1,
-                    crossedReferenceBoundary || fieldReference.Instance.Type?.IsReferenceType == true,
-                    visitedLocals);
-
-            case IEventReferenceOperation eventReference when eventReference.Instance is not null:
-                return ResolveTargets(
-                    eventReference.Instance,
-                    depth + 1,
-                    crossedReferenceBoundary || eventReference.Instance.Type?.IsReferenceType == true,
-                    visitedLocals);
-
-            case IConditionalOperation conditional:
-                return ConstAliasState.Union(
-                    ResolveTargets(
-                        conditional.WhenTrue,
-                        depth,
-                        crossedReferenceBoundary,
-                        new(visitedLocals, SymbolEqualityComparer.Default)),
-                    ResolveTargets(
-                        conditional.WhenFalse,
-                        depth,
-                        crossedReferenceBoundary,
-                        new(visitedLocals, SymbolEqualityComparer.Default)));
-
-            case ICoalesceOperation coalesce:
-                return ConstAliasState.Union(
-                    ResolveTargets(
-                        coalesce.Value,
-                        depth,
-                        crossedReferenceBoundary,
-                        new(visitedLocals, SymbolEqualityComparer.Default)),
-                    ResolveTargets(
-                        coalesce.WhenNull,
-                        depth,
-                        crossedReferenceBoundary,
-                        new(visitedLocals, SymbolEqualityComparer.Default)));
-
-            case IInvocationOperation { IsImplicit: true, TargetMethod.Name: "GetEnumerator", Instance: { } instance, }:
-                return ResolveTargets(instance, depth, crossedReferenceBoundary, visitedLocals);
-
-            case IFlowCaptureReferenceOperation captureReference:
-                return ApplyPath(State.GetCapture(captureReference.Id), depth, crossedReferenceBoundary);
-
-            case IParameterReferenceOperation parameterReference:
-                return ImmutableArray.Create(new ConstMutationTarget(parameterReference.Parameter, depth));
-
-            case ILocalReferenceOperation localReference:
-                return ResolveLocal(localReference.Local, depth, crossedReferenceBoundary, visitedLocals);
-
-            case IInstanceReferenceOperation:
-                return ImmutableArray.Create(new ConstMutationTarget(owningSymbol, Math.Max(0, depth - 1)));
-
-            default:
-                return ImmutableArray<ConstMutationTarget>.Empty;
-        }
-    }
-
-    private bool IsStaticMemberOfOwningType(ISymbol member)
-    {
-        return owningSymbol.IsStatic
-               && SymbolEqualityComparer.Default.Equals(member.ContainingType, owningSymbol.ContainingType);
-    }
-
-    private ImmutableArray<ConstMutationTarget> ResolveLocal(
-        ILocalSymbol local,
-        int depth,
-        bool crossedReferenceBoundary,
-        HashSet<ILocalSymbol> visitedLocals)
-    {
-        var aliases = State.GetAliases(local);
-        var targets = ApplyPath(aliases, depth, crossedReferenceBoundary);
-        if (State.TryGetLocalDepths(local, out _))
-        {
-            targets = ConstAliasState.Union(
-                targets,
-                ImmutableArray.Create(new ConstMutationTarget(local, depth)));
-        }
-
-        if (!visitedLocals.Add(local))
-        {
-            return targets;
-        }
-
-        return targets.IsEmpty
-            ? ImmutableArray.Create(new ConstMutationTarget(local, depth))
-            : targets;
-    }
-
-    private bool TryGetProtectedDepths(ISymbol symbol, out uint depths)
-    {
-        if (symbol is ILocalSymbol local && State.TryGetLocalDepths(local, out depths))
-        {
-            return true;
-        }
-
-        if (symbol is IParameterSymbol { RefKind: RefKind.Out, })
-        {
-            depths = default;
-            return false;
-        }
-
-        if (TryGetAccessorDepths(symbol, out depths))
-        {
-            return true;
-        }
-
-        var found = ConstContractResolver.TryGetConstDepths(symbol, out depths);
-        if (symbol is IParameterSymbol parameter
-            && IsOwningExtensionReceiver(parameter)
-            && TryGetProtectedDepths(owningSymbol, out var ownerDepths))
-        {
-            depths |= ownerDepths << 1;
-            found = true;
-        }
-
-        return found;
-    }
-
-    private bool IsOwningExtensionReceiver(IParameterSymbol parameter)
-    {
-        return ConstContractResolver.GetExtensionReceiverParameter(owningSymbol) is { } extReceiver
-            && SymbolEqualityComparer.Default.Equals(extReceiver, parameter);
-    }
-
-    private static bool TryGetAccessorDepths(ISymbol symbol, out uint depths)
-    {
-        if (symbol is not IMethodSymbol accessor
-            || accessor.MethodKind is not (MethodKind.PropertyGet or MethodKind.PropertySet)
-            || accessor.AssociatedSymbol is not IPropertySymbol)
-        {
-            depths = default;
-            return false;
-        }
-
-        if (ConstContractResolver.TryGetAccessorDepths(accessor, out depths))
-        {
-            return true;
-        }
-
-        depths = accessor.MethodKind == MethodKind.PropertyGet
-            ? uint.MaxValue
-            : (uint.MaxValue << 1);
-        return true;
-    }
-
-    private static IOperation UnwrapConversion(IOperation operation)
-    {
-        while (operation is IConversionOperation conversion)
-        {
-            operation = conversion.Operand;
-        }
-
-        return operation;
-    }
-
-    private static bool IsValidConstLocalInitializer(IInvocationOperation invocation)
-    {
-        return invocation.Parent is IVariableInitializerOperation
-        {
-            Parent: IVariableDeclaratorOperation,
-        }
-
-               || (invocation.Parent is ISimpleAssignmentOperation
-               {
-                   Target: ILocalReferenceOperation,
-               }
-
-               && IsDirectInitializerSyntax(invocation.Syntax));
-    }
-
-    private static bool IsDirectInitializerSyntax(SyntaxNode invocationSyntax)
-    {
-        var valueSyntax = invocationSyntax;
-        if (valueSyntax.Parent is RefExpressionSyntax refExpression)
-        {
-            valueSyntax = refExpression;
-        }
-
-        if (valueSyntax.Parent is not EqualsValueClauseSyntax equalsValue
-            || equalsValue.Parent is not VariableDeclaratorSyntax)
-        {
-            return false;
-        }
-
-        return equalsValue.Value == valueSyntax;
-    }
-
-    private static bool TryGetConstLocalDepths(IInvocationOperation invocation, out uint depths)
-    {
-        var depthArgument = invocation.Arguments.FirstOrDefault(argument => argument.Parameter?.Ordinal == 1);
-        if (depthArgument is null)
-        {
-            depths = uint.MaxValue;
-            return true;
-        }
-
-        if (depthArgument.Value.ConstantValue.Value is uint value)
-        {
-            depths = value;
-            return true;
-        }
-
-        depths = default;
-        return false;
-    }
-
-    private static ImmutableArray<ConstMutationTarget> AddDepth(
-        in ImmutableArray<ConstMutationTarget> targets,
-        int depth)
-    {
-        if (depth == 0 || targets.IsEmpty)
-        {
-            return targets;
-        }
-
-        return targets
-            .Select(target => new ConstMutationTarget(
-                target.Symbol,
-                target.Depth + depth,
-                target.RequiresReferenceBoundary))
-            .ToImmutableArray();
-    }
-
-    private static ImmutableArray<ConstMutationTarget> ApplyPath(
-        in ImmutableArray<ConstMutationTarget> targets,
-        int depth,
-        bool crossedReferenceBoundary)
-    {
-        if (!crossedReferenceBoundary)
-        {
-            return AddDepth(targets, depth);
-        }
-
-        return targets
-            .Select(target => new ConstMutationTarget(target.Symbol, target.Depth + depth))
-            .ToImmutableArray();
-    }
-
-    private ImmutableArray<ConstMutationTarget> ResolveAssignmentTargets(ILocalSymbol local, IOperation? value)
-    {
-        var targets = ResolveTargets(value);
-        if (local.RefKind != RefKind.None || !local.Type.IsValueType)
-        {
-            return targets;
-        }
-
-        return targets
-            .Select(target => new ConstMutationTarget(target.Symbol, target.Depth, requiresReferenceBoundary: true))
-            .ToImmutableArray();
-    }
-
-    private static IOperation? GetValueArgument(IInvocationOperation invocation)
-    {
-        return invocation.Arguments.FirstOrDefault(argument => argument.Parameter?.Ordinal == 0)?.Value;
-    }
-
-    private void RebindRefAlias(ISimpleAssignmentOperation operation)
-    {
-        if (operation.Target is not ILocalReferenceOperation { Local.RefKind: not RefKind.None, } localReference)
-        {
-            return;
-        }
-
-        if (operation.Value is IInvocationOperation invocation
-            && ConstContractResolver.IsConstLocal(invocation.TargetMethod)
-            && TryGetConstLocalDepths(invocation, out var depths))
-        {
-            State.SetLocalDepths(localReference.Local, depths);
-            State.SetAliases(localReference.Local, ResolveTargets(GetValueArgument(invocation)));
-            return;
-        }
-
-        State.SetAliases(localReference.Local, ResolveTargets(operation.Value));
-    }
-
-    private void SetForEachAliases(IOperation loopControlVariable, in ImmutableArray<ConstMutationTarget> targets)
-    {
-        switch (loopControlVariable)
-        {
-            case IVariableDeclaratorOperation declarator
-                when declarator.Symbol.RefKind != RefKind.None || declarator.Symbol.Type.IsReferenceType:
-                State.SetAliases(declarator.Symbol, targets);
-                break;
-
-            case ILocalReferenceOperation localReference when localReference.Local.Type.IsReferenceType:
-                State.SetAliases(localReference.Local, targets);
-                break;
-
-            case IDeclarationExpressionOperation declaration:
-                foreach (var child in declaration.ChildOperations)
-                {
-                    SetForEachAliases(child, targets);
-                }
-
-                break;
+            Visit(nextVariable);
         }
     }
 }

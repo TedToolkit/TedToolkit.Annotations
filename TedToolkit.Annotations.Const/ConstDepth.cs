@@ -14,8 +14,9 @@ namespace TedToolkit.Annotations.Const;
 /// <para>Each member maps directly to one bit of the underlying 32-bit <see cref="uint"/> value.</para>
 /// <para>
 /// On a parameter, <see cref="DEPTH0"/> protects the parameter variable itself and <see cref="DEPTH1"/> through
-/// <see cref="DEPTH31"/> protect successive member depths. On a method, <see cref="DEPTH0"/> through
-/// <see cref="DEPTH31"/> protect successive member depths of the current instance.
+/// <see cref="DEPTH31"/> protect successive member depths, where <see cref="DEPTH31"/> saturates to protect depth 31
+/// and all deeper levels (<c>31+</c>). On a method, <see cref="DEPTH0"/> through <see cref="DEPTH31"/> protect
+/// successive member depths of the current instance (with <see cref="DEPTH31"/> covering depth 31 and greater).
 /// </para>
 /// </remarks>
 [Flags]
@@ -803,17 +804,17 @@ public enum ConstDepth : uint
         | DEPTH30,
 
     /// <summary>
-    /// Protects depth 31.
+    /// Protects depth 31 and all greater depths (<c>31+</c>).
     /// </summary>
     DEPTH31 = 1U << 31,
 
     /// <summary>
-    /// Protects depth 31.
+    /// Protects depth 31 and all greater depths (<c>31+</c>).
     /// </summary>
     DEPTH31_OR_GREATER = DEPTH31,
 
     /// <summary>
-    /// Protects depths 30 through 31.
+    /// Protects depth 30 and all greater depths.
     /// </summary>
     DEPTH30_OR_GREATER = DEPTH30
         | DEPTH31,
@@ -1428,7 +1429,7 @@ public enum ConstDepth : uint
         | DEPTH31,
 
     /// <summary>
-    /// Protects all 32 depths.
+    /// Protects all depths (0 through 31 and greater).
     /// </summary>
     ALL = DEPTH0
           | DEPTH1
@@ -1464,13 +1465,8 @@ public enum ConstDepth : uint
           | DEPTH31,
 
     /// <summary>
-    /// Protects depths 0 through 31.
+    /// Protects depth 0 and all greater depths.
     /// </summary>
     DEPTH0_OR_GREATER = ALL,
-
-    /// <summary>
-    /// Protects depths 0 through 31.
-    /// </summary>
-    DEPTH31_OR_LOWER = ALL,
 }
 #pragma warning restore CA1028

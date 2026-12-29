@@ -74,7 +74,7 @@ internal sealed class ConstAttributeTests
     }
 
     /// <summary>
-    /// 验证每个大于等于和小于等于深度掩码均覆盖正确的连续位范围。
+    /// 验证每个大于等于和小于等于深度掩码均覆盖正确的连续位范围，且已移除 DEPTH31_OR_LOWER。
     /// </summary>
     /// <returns>A task that represents the asynchronous test operation.</returns>
     [Test]
@@ -83,11 +83,46 @@ internal sealed class ConstAttributeTests
         for (var depth = 0; depth < 32; depth++)
         {
             var greater = Enum.Parse<ConstDepth>($"DEPTH{depth}_OR_GREATER");
-            var lower = Enum.Parse<ConstDepth>($"DEPTH{depth}_OR_LOWER");
-            var expectedLower = depth == 31 ? uint.MaxValue : (1U << (depth + 1)) - 1U;
-
             await Assert.That((uint)greater).IsEqualTo(uint.MaxValue << depth);
-            await Assert.That((uint)lower).IsEqualTo(expectedLower);
+
+            if (depth < 31)
+            {
+                var lower = Enum.Parse<ConstDepth>($"DEPTH{depth}_OR_LOWER");
+                await Assert.That((uint)lower).IsEqualTo((1U << (depth + 1)) - 1U);
+            }
         }
+
+        await Assert.That(Enum.TryParse<ConstDepth>("DEPTH31_OR_LOWER", out _)).IsFalse();
+    }
+
+    /// <summary>
+    /// 验证 ConstAttribute 与 MutableAttribute 支持预期的 AttributeTargets。
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test operation.</returns>
+    [Test]
+    public async Task Should_have_expected_attribute_usage_targets()
+    {
+        var constUsage = (AttributeUsageAttribute)Attribute.GetCustomAttribute(
+            typeof(ConstAttribute),
+            typeof(AttributeUsageAttribute))!;
+        var mutableUsage = (AttributeUsageAttribute)Attribute.GetCustomAttribute(
+            typeof(MutableAttribute),
+            typeof(AttributeUsageAttribute))!;
+
+        await Assert.That(constUsage.ValidOn).IsEqualTo(
+            AttributeTargets.Class
+            | AttributeTargets.Struct
+            | AttributeTargets.Interface
+            | AttributeTargets.Method
+            | AttributeTargets.Property
+            | AttributeTargets.Parameter
+            | AttributeTargets.Field
+            | AttributeTargets.ReturnValue);
+        await Assert.That(mutableUsage.ValidOn).IsEqualTo(
+            AttributeTargets.Method
+            | AttributeTargets.Property
+            | AttributeTargets.Parameter
+            | AttributeTargets.Field
+            | AttributeTargets.ReturnValue);
     }
 }

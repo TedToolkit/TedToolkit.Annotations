@@ -27,13 +27,7 @@ public sealed class ConstContractInferenceAnalyzer : DiagnosticAnalyzer
     /// </summary>
     public const string DIAGNOSTIC_ID = "TAC303";
 
-    private static readonly DiagnosticDescriptor _contractCanBeGenerated = new(
-        DIAGNOSTIC_ID,
-        "Generate Const contract",
-        "Const contract can be generated from annotated invocations",
-        "Const",
-        DiagnosticSeverity.Hidden,
-        isEnabledByDefault: true);
+    private static readonly DiagnosticDescriptor _contractCanBeGenerated = ConstDiagnostics.ContractCanBeGenerated;
 
     /// <inheritdoc />
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics
@@ -59,7 +53,7 @@ public sealed class ConstContractInferenceAnalyzer : DiagnosticAnalyzer
 
     private static void RegisterConstContractInference(CompilationStartAnalysisContext context)
     {
-        if (!ConstAnalysisOptions.IsEnabled(context.Options.AnalyzerConfigOptionsProvider))
+        if (context.Compilation.GetTypeByMetadataName("TedToolkit.Annotations.Const.ConstAttribute") is null)
         {
             return;
         }
@@ -70,6 +64,12 @@ public sealed class ConstContractInferenceAnalyzer : DiagnosticAnalyzer
     private static void AnalyzeMethod(SyntaxNodeAnalysisContext context)
     {
         var declaration = (MethodDeclarationSyntax)context.Node;
+        if (ConstAnalysisOptions.GetMode(context.Options.AnalyzerConfigOptionsProvider, declaration.SyntaxTree)
+            == ConstAnalysisMode.Disabled)
+        {
+            return;
+        }
+
         if (!ConstContractInference.TryInfer(declaration, context.SemanticModel, context.CancellationToken, out _, out _))
         {
             return;

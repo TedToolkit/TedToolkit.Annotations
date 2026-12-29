@@ -5,10 +5,14 @@
 // </copyright>
 // -----------------------------------------------------------------------
 
+using System.Collections.Immutable;
+
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.CodeAnalysis.FlowAnalysis;
 using Microsoft.CodeAnalysis.Operations;
+
+using TedToolkit.Annotations.Analyzer.Const.Contracts;
 
 namespace TedToolkit.Annotations.Analyzer.Const.Flow;
 
@@ -21,46 +25,315 @@ internal static class ConstDataFlowAnalysis
     /// Analyzes every operation block owned by a method or accessor.
     /// </summary>
     /// <param name="context">The operation-block analysis context.</param>
-    internal static void Analyze(in OperationBlockAnalysisContext context)
+    /// <param name="mode">The configured const analysis mode.</param>
+    internal static void Analyze(in OperationBlockAnalysisContext context, ConstAnalysisMode mode)
     {
-        foreach (var operationBlock in context.OperationBlocks)
+        if (!ShouldAnalyze(context.OwningSymbol, context.OperationBlocks, mode))
         {
-            var graph = CreateGraph(GetRoot(operationBlock), context.CancellationToken);
+            return;
+        }
+
+        var visitedLocalFunctions = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+        foreach (var root in context.OperationBlocks.Select(GetRoot).Distinct())
+        {
+            var graph = CreateGraph(root, context.CancellationToken);
             if (graph is null)
             {
                 continue;
             }
 
-            AnalyzeGraph(graph, context.OwningSymbol, context.ReportDiagnostic, context.CancellationToken);
+            AnalyzeGraph(
+                graph,
+                context.OwningSymbol,
+                context.OwningSymbol,
+                mode,
+                context.ReportDiagnostic,
+                visitedLocalFunctions,
+                context.CancellationToken);
+        }
+    }
+
+    private static bool ShouldAnalyze(
+        ISymbol owningSymbol,
+        in ImmutableArray<IOperation> operationBlocks,
+        ConstAnalysisMode mode)
+    {
+        if (mode == ConstAnalysisMode.Strict
+            && owningSymbol is IMethodSymbol strictMethod
+            && !ConstContractResolver.IsMarkedMutable(strictMethod)
+            && (strictMethod.MethodKind is MethodKind.PropertyGet or MethodKind.PropertySet
+                || ConstBuiltInContracts.IsStandardReadOnlyObjectMethod(strictMethod)))
+        {
+            return true;
+        }
+
+        if (mode != ConstAnalysisMode.AnnotatedOnly
+            && owningSymbol is IMethodSymbol owningMethod
+            && owningMethod.Parameters.Any(parameter =>
+                parameter.RefKind is RefKind.In or RefKind.RefReadOnlyParameter
+                && !ConstContractResolver.IsMarkedMutable(parameter)
+                && !ConstBuiltInContracts.IsDeeplyImmutableType(parameter.Type)))
+        {
+            return true;
+        }
+
+        if (ConstContractResolver.HasAnyContract(owningSymbol))
+        {
+            return true;
+        }
+
+        // Fast-path: skip CFG construction unless AsConst.Local, [Const] fields, or [return: Const] calls appear.
+        var finder = new ConstSourceReferenceFinder();
+        foreach (var block in operationBlocks)
+        {
+            finder.Visit(block);
+            if (finder.Found)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private sealed class ConstSourceReferenceFinder : OperationWalker
+    {
+        internal bool Found { get; private set; }
+
+        public override void DefaultVisit(IOperation operation)
+        {
+            if (Found)
+            {
+                return;
+            }
+
+            base.DefaultVisit(operation);
+        }
+
+        public override void VisitInvocation(IInvocationOperation operation)
+        {
+            if (Found)
+            {
+                return;
+            }
+
+            if (ConstContractResolver.IsConstLocal(operation.TargetMethod)
+                || ConstContractResolver.TryGetReturnConstDepths(operation.TargetMethod, out _))
+            {
+                Found = true;
+                return;
+            }
+
+            base.VisitInvocation(operation);
+        }
+
+        public override void VisitFieldReference(IFieldReferenceOperation operation)
+        {
+            if (Found)
+            {
+                return;
+            }
+
+            if (ConstContractResolver.TryGetConstDepths(operation.Field, out _))
+            {
+                Found = true;
+                return;
+            }
+
+            base.VisitFieldReference(operation);
+        }
+
+        public override void VisitPropertyReference(IPropertyReferenceOperation operation)
+        {
+            if (Found)
+            {
+                return;
+            }
+
+            if (ConstContractResolver.TryGetReturnConstDepths(operation.Property, out _))
+            {
+                Found = true;
+                return;
+            }
+
+            base.VisitPropertyReference(operation);
+        }
+
+        public override void VisitParameterReference(IParameterReferenceOperation operation)
+        {
+            if (Found)
+            {
+                return;
+            }
+
+            if (ConstContractResolver.TryGetConstDepths(operation.Parameter, out _))
+            {
+                Found = true;
+                return;
+            }
+
+            base.VisitParameterReference(operation);
+        }
+
+        public override void VisitLocalFunction(ILocalFunctionOperation operation)
+        {
+            if (Found)
+            {
+                return;
+            }
+
+            if (ConstContractResolver.HasAnyContract(operation.Symbol))
+            {
+                Found = true;
+                return;
+            }
+
+            base.VisitLocalFunction(operation);
+        }
+
+        public override void VisitAnonymousFunction(IAnonymousFunctionOperation operation)
+        {
+            if (Found)
+            {
+                return;
+            }
+
+            if (ConstContractResolver.HasAnyContract(operation.Symbol))
+            {
+                Found = true;
+                return;
+            }
+
+            base.VisitAnonymousFunction(operation);
+        }
+
+        public override void VisitVariableDeclarator(IVariableDeclaratorOperation operation)
+        {
+            if (Found)
+            {
+                return;
+            }
+
+            if (ConstContractResolver.TryGetValueTypeDefaultConstDepths(operation.Symbol.Type, out _))
+            {
+                Found = true;
+                return;
+            }
+
+            base.VisitVariableDeclarator(operation);
+        }
+
+        public override void VisitObjectCreation(IObjectCreationOperation operation)
+        {
+            if (Found)
+            {
+                return;
+            }
+
+            if (ConstContractResolver.TryGetValueTypeDefaultConstDepths(operation.Type, out _))
+            {
+                Found = true;
+                return;
+            }
+
+            base.VisitObjectCreation(operation);
         }
     }
 
     private static void AnalyzeGraph(
         ControlFlowGraph graph,
         ISymbol owningSymbol,
+        ISymbol returningSymbol,
+        ConstAnalysisMode mode,
         Action<Diagnostic> reportDiagnostic,
-        CancellationToken cancellationToken)
+        HashSet<IMethodSymbol> visitedLocalFunctions,
+        CancellationToken cancellationToken,
+        ConstAliasState? initialState = null)
     {
-        var inputs = ComputeInputStates(graph, owningSymbol, cancellationToken);
+        var inputs = ComputeInputStates(graph, owningSymbol, returningSymbol, mode, initialState, cancellationToken);
+        var mergedGraphState = new ConstAliasState();
+        var anonymousFunctions = new List<IFlowAnonymousFunctionOperation>();
+        var anonymousFunctionBindings = new Dictionary<
+            IFlowAnonymousFunctionOperation,
+            List<(IParameterSymbol Parameter, ImmutableArray<ConstMutationTarget> Targets)>>();
+
         foreach (var block in graph.Blocks)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (inputs[block.Ordinal] is { } input)
+            if (inputs[block.Ordinal] is not { } input)
             {
-                ProcessBlock(block, input, owningSymbol, reportDiagnostic);
+                continue;
             }
+
+            var output = ProcessBlock(
+                block,
+                input,
+                owningSymbol,
+                returningSymbol,
+                mode,
+                reportDiagnostic,
+                anonymousFunctions,
+                anonymousFunctionBindings);
+            mergedGraphState = ConstAliasState.Merge(mergedGraphState, output);
+        }
+
+        foreach (var localFunction in graph.LocalFunctions)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!visitedLocalFunctions.Add(localFunction))
+            {
+                continue;
+            }
+
+            var localGraph = graph.GetLocalFunctionControlFlowGraph(localFunction, cancellationToken);
+            AnalyzeGraph(
+                localGraph,
+                owningSymbol,
+                localFunction,
+                mode,
+                reportDiagnostic,
+                visitedLocalFunctions,
+                cancellationToken,
+                mergedGraphState);
+        }
+
+        foreach (var anonymousFunction in anonymousFunctions)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var anonymousGraph = graph.GetAnonymousFunctionControlFlowGraph(anonymousFunction, cancellationToken);
+            var anonInitialState = mergedGraphState.Clone();
+            if (anonymousFunctionBindings.TryGetValue(anonymousFunction, out var bindings))
+            {
+                foreach (var (parameter, targets) in bindings)
+                {
+                    anonInitialState.MergeAliases(parameter, targets);
+                }
+            }
+
+            AnalyzeGraph(
+                anonymousGraph,
+                owningSymbol,
+                anonymousFunction.Symbol,
+                mode,
+                reportDiagnostic,
+                visitedLocalFunctions,
+                cancellationToken,
+                anonInitialState);
         }
     }
 
     private static ConstAliasState?[] ComputeInputStates(
         ControlFlowGraph graph,
         ISymbol owningSymbol,
+        ISymbol returningSymbol,
+        ConstAnalysisMode mode,
+        ConstAliasState? initialState,
         CancellationToken cancellationToken)
     {
         // A work queue computes the least fixed point; loop back-edges can add aliases to blocks already visited.
         var inputs = new ConstAliasState?[graph.Blocks.Length];
         var successors = BuildSuccessors(graph);
-        inputs[0] = new();
+        inputs[0] = initialState?.Clone() ?? new();
         var pending = new Queue<BasicBlock>();
         pending.Enqueue(graph.Blocks[0]);
 
@@ -73,7 +346,7 @@ internal static class ConstDataFlowAnalysis
                 continue;
             }
 
-            var output = ProcessBlock(block, input, owningSymbol, null);
+            var output = ProcessBlock(block, input, owningSymbol, returningSymbol, mode, null, null);
             foreach (var successor in successors[block.Ordinal])
             {
                 Propagate(graph.Blocks[successor], output, inputs, pending);
@@ -87,15 +360,34 @@ internal static class ConstDataFlowAnalysis
         BasicBlock block,
         ConstAliasState input,
         ISymbol owningSymbol,
-        Action<Diagnostic>? reportDiagnostic)
+        ISymbol returningSymbol,
+        ConstAnalysisMode mode,
+        Action<Diagnostic>? reportDiagnostic,
+        List<IFlowAnonymousFunctionOperation>? anonymousFunctions,
+        Dictionary<
+            IFlowAnonymousFunctionOperation,
+            List<(IParameterSymbol Parameter, ImmutableArray<ConstMutationTarget> Targets)>>? anonymousFunctionBindings = null)
     {
-        var walker = new ConstOperationWalker(owningSymbol, input.Clone(), reportDiagnostic);
+        var walker = new ConstOperationWalker(
+            owningSymbol,
+            mode,
+            input.Clone(),
+            reportDiagnostic,
+            anonymousFunctions,
+            returningSymbol,
+            anonymousFunctionBindings);
         foreach (var operation in block.Operations)
         {
             walker.Visit(operation);
         }
 
         walker.Visit(block.BranchValue);
+        if (block.FallThroughSuccessor?.Semantics == ControlFlowBranchSemantics.Return
+            && block.BranchValue is { } returnValue)
+        {
+            walker.AnalyzeReturnValue(returnValue);
+        }
+
         return walker.State;
     }
 

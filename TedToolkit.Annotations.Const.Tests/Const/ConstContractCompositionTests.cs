@@ -70,8 +70,11 @@ internal sealed class ConstContractCompositionTests
             }
             """).ConfigureAwait(false);
 
-        await Assert.That(diagnostics.Select(diagnostic => diagnostic.Id))
-            .IsEquivalentTo([ConstMutationAnalyzer.DIAGNOSTIC_ID,]);
+        await Assert.That(diagnostics.Select(diagnostic => diagnostic.Id)).IsEquivalentTo(
+        [
+            ConstMutationAnalyzer.CONFLICTING_CONTRACT_DIAGNOSTIC_ID,
+            ConstMutationAnalyzer.DIAGNOSTIC_ID,
+        ]);
     }
 
     /// <summary>

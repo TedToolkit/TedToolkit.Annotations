@@ -60,7 +60,16 @@ internal static class ConstContractInference
             hasContract = true;
         }
 
-        return hasContract && (methodDepths != 0 || parameterDepths.Count != 0);
+        if (hasContract
+            && (methodDepths != 0 || parameterDepths.Count != 0)
+            && !HasConflictingMutation(declaration, semanticModel, method, methodDepths, depthsByParameter, cancellationToken))
+        {
+            return true;
+        }
+
+        methodDepths = 0;
+        parameterDepths = new Dictionary<IParameterSymbol, uint>(SymbolEqualityComparer.Default);
+        return false;
     }
 
     private static bool TryInferInvocation(
@@ -80,14 +89,26 @@ internal static class ConstContractInference
         }
 
         if (methodHasContract && invocation.Instance is not null
-            && !TryApplyDepths(invocation.Instance, calledMethodDepths, containingMethod, ref methodDepths, parameterDepths))
+            && !TryApplyDepths(
+                invocation.Instance,
+                calledMethodDepths,
+                isReceiver: true,
+                containingMethod,
+                ref methodDepths,
+                parameterDepths))
         {
             return false;
         }
 
         foreach (var contract in parameterContracts.Where(contract => contract.HasContract))
         {
-            if (!TryApplyDepths(contract.Argument.Value, contract.Depths, containingMethod, ref methodDepths, parameterDepths))
+            if (!TryApplyDepths(
+                    contract.Argument.Value,
+                    contract.Depths,
+                    isReceiver: false,
+                    containingMethod,
+                    ref methodDepths,
+                    parameterDepths))
             {
                 return false;
             }
@@ -110,6 +131,7 @@ internal static class ConstContractInference
     private static bool TryApplyDepths(
         IOperation value,
         uint requiredDepths,
+        bool isReceiver,
         IMethodSymbol containingMethod,
         ref uint methodDepths,
         Dictionary<IParameterSymbol, uint> parameterDepths)
@@ -119,17 +141,38 @@ internal static class ConstContractInference
             return true;
         }
 
-        if (requiredDepths != uint.MaxValue
-            && offset != 0
-            && ((requiredDepths >> (32 - offset)) != 0))
+        uint shiftedDepths;
+        if (isReceiver)
         {
-            return false;
+            shiftedDepths = root is IParameterReferenceOperation
+                ? ConstDepthMask.ShiftLeftSaturating(requiredDepths, offset + 1)
+                : ConstDepthMask.ShiftLeftSaturating(requiredDepths, offset);
+        }
+        else
+        {
+            var effective = requiredDepths & ~1U;
+            if (effective == 0)
+            {
+                return true;
+            }
+
+            if (root is IParameterReferenceOperation)
+            {
+                shiftedDepths = offset == 0 && requiredDepths == uint.MaxValue
+                    ? uint.MaxValue
+                    : ConstDepthMask.ShiftLeftSaturating(effective, offset);
+            }
+            else
+            {
+                shiftedDepths = offset == 0
+                    ? ConstDepthMask.ShiftRightSaturating(effective, 1)
+                    : ConstDepthMask.ShiftLeftSaturating(effective, offset - 1);
+            }
         }
 
-        var shiftedDepths = requiredDepths == uint.MaxValue ? uint.MaxValue : requiredDepths << offset;
         switch (root)
         {
-            case IInstanceReferenceOperation:
+            case IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance, }:
                 methodDepths |= shiftedDepths;
                 return true;
 
@@ -144,6 +187,25 @@ internal static class ConstContractInference
         }
     }
 
+    private static bool HasConflictingMutation(
+        MethodDeclarationSyntax declaration,
+        SemanticModel semanticModel,
+        IMethodSymbol containingMethod,
+        uint methodDepths,
+        Dictionary<IParameterSymbol, uint> parameterDepths,
+        CancellationToken cancellationToken)
+    {
+        var bodySyntax = (SyntaxNode?)declaration.Body ?? declaration.ExpressionBody;
+        if (bodySyntax is null || semanticModel.GetOperation(bodySyntax, cancellationToken) is not { } bodyOperation)
+        {
+            return false;
+        }
+
+        var walker = new MutationConflictWalker(containingMethod, methodDepths, parameterDepths);
+        walker.Visit(bodyOperation);
+        return walker.HasConflict;
+    }
+
     private static bool TryGetRoot(IOperation operation, out IOperation root, out int offset)
     {
         offset = 0;
@@ -153,6 +215,10 @@ internal static class ConstContractInference
             {
                 case IConversionOperation conversion:
                     operation = conversion.Operand;
+                    continue;
+
+                case IParenthesizedOperation parenthesized:
+                    operation = parenthesized.Operand;
                     continue;
 
                 case IFieldReferenceOperation field when field.Instance is not null:
@@ -165,13 +231,141 @@ internal static class ConstContractInference
                     operation = property.Instance;
                     continue;
 
-                case IInstanceReferenceOperation or IParameterReferenceOperation:
+                case IArrayElementReferenceOperation arrayElement:
+                    offset++;
+                    operation = arrayElement.ArrayReference;
+                    continue;
+
+                case IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance, }:
+                    root = operation;
+                    return true;
+
+                case IParameterReferenceOperation:
                     root = operation;
                     return true;
 
                 default:
                     root = operation;
                     return false;
+            }
+        }
+    }
+
+    private sealed class MutationConflictWalker(
+        IMethodSymbol containingMethod,
+        uint methodDepths,
+        Dictionary<IParameterSymbol, uint> parameterDepths) : OperationWalker
+    {
+        internal bool HasConflict { get; private set; }
+
+        public override void VisitSimpleAssignment(ISimpleAssignmentOperation operation)
+        {
+            CheckTarget(operation.Target);
+            base.VisitSimpleAssignment(operation);
+        }
+
+        public override void VisitCompoundAssignment(ICompoundAssignmentOperation operation)
+        {
+            CheckTarget(operation.Target);
+            base.VisitCompoundAssignment(operation);
+        }
+
+        public override void VisitCoalesceAssignment(ICoalesceAssignmentOperation operation)
+        {
+            CheckTarget(operation.Target);
+            base.VisitCoalesceAssignment(operation);
+        }
+
+        public override void VisitIncrementOrDecrement(IIncrementOrDecrementOperation operation)
+        {
+            CheckTarget(operation.Target);
+            base.VisitIncrementOrDecrement(operation);
+        }
+
+        public override void VisitEventAssignment(IEventAssignmentOperation operation)
+        {
+            CheckTarget(operation.EventReference);
+            base.VisitEventAssignment(operation);
+        }
+
+        public override void VisitAddressOf(IAddressOfOperation operation)
+        {
+            CheckTarget(operation.Reference);
+            base.VisitAddressOf(operation);
+        }
+
+        public override void VisitArgument(IArgumentOperation operation)
+        {
+            if (operation.Parameter?.RefKind is RefKind.Ref or RefKind.Out)
+            {
+                CheckTarget(operation.Value);
+            }
+
+            base.VisitArgument(operation);
+        }
+
+        public override void VisitReturn(IReturnOperation operation)
+        {
+            if (containingMethod.ReturnsByRef && operation.ReturnedValue is { } returnedValue)
+            {
+                CheckTarget(returnedValue);
+            }
+
+            base.VisitReturn(operation);
+        }
+
+        private void CheckTarget(IOperation target)
+        {
+            if (HasConflict)
+            {
+                return;
+            }
+
+            var current = target;
+            while (current is IConversionOperation or IParenthesizedOperation)
+            {
+                current = current is IConversionOperation conv ? conv.Operand : ((IParenthesizedOperation)current).Operand;
+            }
+
+            if (current is IFieldReferenceOperation { Field: var mutableField, }
+                && ConstContractResolver.IsMutableField(mutableField))
+            {
+                return;
+            }
+
+            if (target is ITupleOperation tuple)
+            {
+                foreach (var element in tuple.Elements)
+                {
+                    CheckTarget(element);
+                }
+
+                return;
+            }
+
+            if (!TryGetRoot(target, out var root, out var offset))
+            {
+                return;
+            }
+
+            switch (root)
+            {
+                case IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance, }
+                    when offset > 0 && ConstDepthMask.IsDepthProtected(methodDepths, offset - 1):
+                    HasConflict = true;
+                    break;
+
+                case IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance, }
+                    when offset == 0 && ConstDepthMask.IsDepthProtected(methodDepths, 0):
+                    HasConflict = true;
+                    break;
+
+                case IParameterReferenceOperation parameterReference
+                    when SymbolEqualityComparer.Default.Equals(parameterReference.Parameter.ContainingSymbol, containingMethod)
+                    && parameterDepths.TryGetValue(parameterReference.Parameter, out var depths)
+                    && ConstDepthMask.IsDepthProtected(depths, offset):
+                    HasConflict = true;
+                    break;
             }
         }
     }

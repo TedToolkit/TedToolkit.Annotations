@@ -35,7 +35,7 @@ Targets .NET 6.0 through .NET 11.0, .NET Framework 4.7.2 and 4.8, and .NET Stand
 
 ## Agent skill
 
-The `use-documentation-annotations` skill ships in `TedToolkit.Annotations.Documentations`, which this package restores as a dependency. If your project references only this package, get the resolved `TedToolkit.Annotations.Documentations` version from `dotnet package list --include-transitive` and import the skill with `dotnet-package-skills install --package TedToolkit.Annotations.Documentations@<resolved-version>`.
+This package ships the `use-assertion-annotations` skill directly inside its NuGet package (`skills/use-assertion-annotations/`), and depends on `TedToolkit.Annotations.Documentations` which ships `use-documentation-annotations`. Install them into your repository with `dotnet-package-skills install`.
 
 ## Related documentation
 
